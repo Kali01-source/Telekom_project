@@ -248,6 +248,59 @@ def execute_generated(kind: object, values: object) -> dict:
     return {"machine": machine, "results": results, "ok": all(item["ok"] for item in results)}
 
 
+def _run_kathara_exec(machine: str, command: list[str], timeout: int = 15) -> subprocess.CompletedProcess:
+    kathara = shutil.which("kathara")
+    if not kathara:
+        raise RuntimeError("A Kathará CLI (kathara) nem található a PATH-ban.")
+    argv = [kathara, "exec", "-d", str(LAB_DIR), machine, "--", *command]
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"A Kathará parancs időtúllépés miatt leállt: {shlex.join(command)}") from exc
+    except OSError as exc:
+        raise RuntimeError(f"A Kathará parancs nem indítható: {exc}") from exc
+
+
+def test_ping(source: object, target: object) -> dict:
+    source = _require_machine(source)
+    target = _require_machine(target)
+    if source == target:
+        raise ValueError("A forrás és a cél különböző gép legyen.")
+    address_result = _run_kathara_exec(target, ["ip", "-o", "-4", "addr", "show", "scope", "global"])
+    if address_result.returncode:
+        detail = (address_result.stderr or address_result.stdout).strip()
+        raise RuntimeError(f"A célgép IPv4 címei nem kérdezhetők le. {detail[:500]}")
+    addresses = []
+    for address in re.findall(r"\binet\s+(\d{1,3}(?:\.\d{1,3}){3})/\d{1,2}\b", address_result.stdout):
+        try:
+            parsed = ipaddress.IPv4Address(address)
+        except ipaddress.AddressValueError:
+            continue
+        if not parsed.is_loopback and str(parsed) not in addresses:
+            addresses.append(str(parsed))
+    if not addresses:
+        return {
+            "source": source,
+            "target": target,
+            "reachable": False,
+            "results": [],
+            "message": "A célgépen nem található aktív IPv4-cím.",
+        }
+    results = []
+    for address in addresses[:8]:
+        result = _run_kathara_exec(source, ["ping", "-n", "-c", "1", "-W", "2", address], timeout=8)
+        output = (result.stdout or result.stderr).strip()[:1000]
+        results.append({"address": address, "ok": result.returncode == 0, "output": output})
+        if result.returncode == 0:
+            break
+    return {
+        "source": source,
+        "target": target,
+        "reachable": any(result["ok"] for result in results),
+        "results": results,
+    }
+
+
 def start_connect(machine: object) -> str:
     machine = _require_machine(machine)
     kathara = shutil.which("kathara")
@@ -448,16 +501,17 @@ def _read_machine_ips(machine: str) -> dict[str, str]:
     return result
 
 
-def _container_status(machine_names: set[str], lab_name: str) -> dict[str, str]:
-    """Read Docker inventory only; never start, stop, or modify containers."""
-    if not machine_names or not shutil.which("docker"):
+def _container_status(machine_names: set[str]) -> dict[str, str]:
+    """Read this lab's device statuses through Kathará's configured container backend."""
+    kathara = shutil.which("kathara")
+    if not machine_names or not kathara:
         return {}
     try:
         proc = subprocess.run(
-            ["docker", "ps", "-a", "--format", "{{json .}}"],
+            [kathara, "linfo", "-d", str(LAB_DIR)],
             capture_output=True,
             text=True,
-            timeout=2,
+            timeout=8,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -465,19 +519,23 @@ def _container_status(machine_names: set[str], lab_name: str) -> dict[str, str]:
     if proc.returncode:
         return {}
     statuses: dict[str, str] = {}
+    device_column = None
+    status_column = None
     for line in proc.stdout.splitlines():
-        try:
-            container = json.loads(line)
-        except json.JSONDecodeError:
+        if "║" not in line and "│" not in line:
             continue
-        name = str(container.get("Names", ""))
-        state = str(container.get("State", "unknown"))
-        lowered = name.lower()
-        if lab_name.lower() not in lowered:
+        cells = [cell.strip() for cell in re.split(r"[║│]", line.strip(" ║│"))]
+        normalized = [re.sub(r"\s+", " ", cell).upper() for cell in cells]
+        if "DEVICE NAME" in normalized and "STATUS" in normalized:
+            device_column = normalized.index("DEVICE NAME")
+            status_column = normalized.index("STATUS")
             continue
-        for machine in machine_names:
-            if re.search(rf"(?<![a-z0-9]){re.escape(machine.lower())}(?![a-z0-9])", lowered):
-                statuses[machine] = state
+        if device_column is None or status_column is None or max(device_column, status_column) >= len(cells):
+            continue
+        machine = cells[device_column]
+        status = cells[status_column].lower()
+        if machine in machine_names and status:
+            statuses[machine] = status
     return statuses
 
 
@@ -544,7 +602,7 @@ def read_lab_state() -> dict:
             for endpoint in link["endpoints"]
             if endpoint["node"] == node["name"]
         })
-    statuses = _container_status(machine_names, LAB_DIR.name)
+    statuses = _container_status(machine_names)
     for name, node in nodes.items():
         node["status"] = statuses.get(name, "unknown")
     return {
@@ -560,6 +618,12 @@ def read_lab_state() -> dict:
 class Handler(BaseHTTPRequestHandler):
     server_version = "KatharaViz/1.0"
 
+    def _write_body(self, content: bytes) -> None:
+        try:
+            self.wfile.write(content)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
     def _send_json(self, status: int, payload: dict) -> None:
         content = json.dumps(payload, ensure_ascii=False).encode()
         self.send_response(status)
@@ -567,7 +631,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(content)))
         self.end_headers()
-        self.wfile.write(content)
+        self._write_body(content)
 
     def _read_json(self) -> dict:
         try:
@@ -600,7 +664,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
-            self.wfile.write(payload)
+            self._write_body(payload)
             return
         match = re.fullmatch(r"/api/connect/([A-Za-z0-9_-]+)/output", path)
         if match:
@@ -621,7 +685,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Length", str(len(content)))
             self.end_headers()
-            self.wfile.write(content)
+            self._write_body(content)
             return
         if path in ("/", "/index.html"):
             target = ROOT / "index.html"
@@ -643,7 +707,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'")
         self.send_header("Content-Length", str(len(content)))
         self.end_headers()
-        self.wfile.write(content)
+        self._write_body(content)
 
     def do_POST(self) -> None:
         if not self._local_request():
@@ -665,6 +729,10 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self._send_json(200, {"ok": True, "shuttingDown": True})
                 _schedule_server_shutdown(self.server)
+                return
+            if path == "/api/ping":
+                result = test_ping(payload.get("source"), payload.get("target"))
+                self._send_json(200, result)
                 return
             if path == "/api/connect":
                 session_id = start_connect(payload.get("device"))

@@ -3,6 +3,9 @@ let state = { nodes: [], links: [], source: "demo" };
 let activeType = "ipv4";
 let pickingDevice = false;
 let pickingConnect = false;
+let pingPickStep = null;
+let pingSource = null;
+let pingResult = null;
 let extraTopologyHeight = 0;
 let connectSessionId = null;
 let terminalPollTimer = null;
@@ -150,7 +153,8 @@ function renderForm(type) {
 function setDevicePicker(active, message = "") {
   pickingDevice = active;
   if (active && pickingConnect) setConnectPicker(false);
-  if (active && selectedNode) clearSelection();
+  if (active && pingPickStep) setPingPicker(false);
+  if (active && pingResult) clearSelection();
   const svg = $("#topology");
   svg.classList.toggle("picking-device", active);
   svg.querySelectorAll(".topology-node").forEach((node) => node.classList.toggle("pick-target", active));
@@ -179,6 +183,7 @@ function chooseDevice(name) {
 }
 function setConnectPicker(active) {
   if (active && pickingDevice) setDevicePicker(false);
+  if (active && pingPickStep) setPingPicker(false);
   pickingConnect = active;
   const svg = $("#topology");
   svg.classList.toggle("picking-connect", active);
@@ -186,6 +191,62 @@ function setConnectPicker(active) {
   $("#connect-button").textContent = active ? "Mégse" : "Connect";
   $("#connect-picker-status").hidden = !active;
   $("#connect-picker-status").textContent = active ? "Válassz egy eszközt a topológián (Esc: mégse)." : "";
+}
+function setPingPicker(active) {
+  if (active && pickingDevice) setDevicePicker(false);
+  if (active && pickingConnect) setConnectPicker(false);
+  pingPickStep = active ? "source" : null;
+  pingSource = null;
+  const svg = $("#topology");
+  svg.classList.toggle("picking-ping", active);
+  svg.querySelectorAll(".topology-node").forEach((node) => node.classList.toggle("pick-target", active));
+  $("#ping-button").textContent = active ? "Mégse" : "Ping";
+  $("#connect-picker-status").hidden = !active;
+  $("#connect-picker-status").textContent = active ? "Válaszd ki a kiinduló eszközt a topológián (Esc: mégse)." : "";
+  if (active) {
+    pingResult = null;
+    updateReachabilityView();
+  }
+}
+function choosePingNode(name) {
+  if (pingPickStep === "source") {
+    pingSource = name;
+    pingPickStep = "target";
+    $("#connect-picker-status").textContent = `Kiinduló eszköz: ${name}. Most válaszd ki a célgépet.`;
+    return;
+  }
+  if (name === pingSource) {
+    $("#connect-picker-status").textContent = "A célgép legyen másik eszköz, mint a kiinduló.";
+    return;
+  }
+  const source = pingSource;
+  setPingPicker(false);
+  runPingTest(source, name);
+}
+async function runPingTest(source, target) {
+  const button = $("#ping-button");
+  const status = $("#connect-picker-status");
+  button.disabled = true;
+  status.hidden = false;
+  status.textContent = `Ping teszt: ${source} → ${target}…`;
+  try {
+    const response = await fetch("/api/ping", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source, target }),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "A ping teszt nem futtatható.");
+    pingResult = result;
+    updateReachabilityView();
+    status.textContent = result.reachable
+      ? `Ping sikeres: ${source} → ${target}.`
+      : `Ping sikertelen: ${source} → ${target}.`;
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
 }
 async function openConnectShell(device) {
   setConnectPicker(false);
@@ -383,7 +444,6 @@ function renderTopology() {
   wrap.style.height = `${height}px`;
   svg.style.height = `${height}px`;
   svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
-  if (selectedNode && !nodes.some((node) => node.name === selectedNode)) selectedNode = null;
   $("#node-tooltip").hidden = true;
   $("#empty-state").hidden = nodes.length !== 0;
   const getPosition = (name) => {
@@ -433,8 +493,10 @@ function renderTopology() {
   }
   for (const node of nodes) {
     const status = node.status || "unknown";
-    const color = status === "running" ? "#51d5b2" : status === "exited" || status === "dead" ? "#f27474" : "#82909b";
-    nodeParts.push(`<g class="topology-node" data-node="${esc(node.name)}" role="button" tabindex="0" aria-label="${esc(node.name)} eszköz; kattints az elérhetőség vizsgálatához, húzd az áthelyezéshez">
+    const color = status === "running" ? "#51d5b2"
+      : status === "exited" || status === "dead" ? "#f27474"
+        : status === "paused" || status === "restarting" ? "#f4bd62" : "#82909b";
+    nodeParts.push(`<g class="topology-node" data-node="${esc(node.name)}" role="button" tabindex="0" aria-label="${esc(node.name)} eszköz; Ping gombbal vizsgálható, húzással áthelyezhető">
       <circle class="node-halo" r="44" fill="transparent"/>
       <circle class="node-circle" r="34" fill="#1e3037" stroke="${color}" stroke-width="2"/>
       <circle cx="23" cy="-23" r="5" fill="${color}"/>
@@ -446,11 +508,14 @@ function renderTopology() {
   updateReachabilityView();
   if (pickingDevice) setDevicePicker(true);
   if (pickingConnect) setConnectPicker(true);
+  if (pingPickStep) {
+    svg.classList.add("picking-ping");
+    svg.querySelectorAll(".topology-node").forEach((node) => node.classList.add("pick-target"));
+  }
 }
 
 const nodePositions = new Map();
 let topologyLayoutMode = null;
-let selectedNode = null;
 let dragState = null;
 
 function updateTopologyGeometry(expandAttempts = 0) {
@@ -600,48 +665,41 @@ function updateTopologyGeometry(expandAttempts = 0) {
   }
 }
 
-function connectedNodes(source) {
-  const visited = new Set([source]);
-  const queue = [source];
-  while (queue.length) {
-    const current = queue.shift();
-    for (const link of state.links) {
-      const connected = link.endpoints.filter((endpoint) => endpoint.node !== current).map((endpoint) => endpoint.node);
-      if (link.endpoints.some((endpoint) => endpoint.node === current)) {
-        for (const name of connected) {
-          if (!visited.has(name)) {
-            visited.add(name);
-            queue.push(name);
-          }
-        }
-      }
-    }
-  }
-  return visited;
-}
-
 function updateReachabilityView() {
   const svg = $("#topology");
   const reachability = $("#reachability");
-  const reachableNodes = selectedNode ? connectedNodes(selectedNode) : new Set();
   svg.querySelectorAll(".topology-node").forEach((group) => {
-    group.classList.toggle("selected", group.dataset.node === selectedNode);
-    group.classList.toggle("unreachable", Boolean(selectedNode) && !reachableNodes.has(group.dataset.node));
+    const source = pingResult?.source === group.dataset.node;
+    const target = pingResult?.target === group.dataset.node;
+    group.classList.toggle("selected", source || target);
+    group.classList.toggle("ping-source", source);
+    group.classList.toggle("ping-target", target);
+    group.classList.toggle("ping-failed", target && !pingResult.reachable);
   });
-  svg.querySelectorAll(".topology-edge, .endpoint-label").forEach((group) => {
-    const reachable = !selectedNode || (reachableNodes.has(group.dataset.from) && reachableNodes.has(group.dataset.to));
-    group.classList.toggle("unreachable", !reachable);
-  });
-  if (!selectedNode) {
+  svg.querySelectorAll(".topology-edge, .endpoint-label").forEach((group) => group.classList.remove("unreachable"));
+  if (!pingResult) {
     reachability.hidden = true;
     reachability.textContent = "";
     return;
   }
-  const destinations = state.nodes.filter((node) => node.name !== selectedNode);
-  const ok = destinations.filter((node) => reachableNodes.has(node.name)).map((node) => node.name);
-  const failed = destinations.filter((node) => !reachableNodes.has(node.name)).map((node) => node.name);
+  const resultClass = pingResult.reachable ? "ping-success" : "ping-failure";
+  const summary = pingResult.reachable ? "Elérhető" : "Nem érhető el";
+  const details = pingResult.results.map((result) =>
+    `<span>${esc(result.address)}: ${result.ok ? "válasz érkezett" : "nincs válasz"}${result.output ? `<small>${esc(result.output)}</small>` : ""}</span>`
+  ).join("");
   reachability.hidden = false;
-  reachability.innerHTML = `<strong>Elérhetőség: ${esc(selectedNode)}</strong><span>${ok.length ? `Ping útvonal (topológia alapján): ${esc(selectedNode)} → ${ok.map(esc).join(", ")}` : "Nincs elérhető cél eszköz."}</span>${failed.length ? `<span class="unreachable-label">Nem elérhető: ${failed.map(esc).join(", ")}</span>` : ""}<small>Szimulált kapcsolat a labor linkjei alapján; valódi ping nem fut.</small>`;
+  reachability.innerHTML = `<strong>Valódi ping: ${esc(pingResult.source)} → ${esc(pingResult.target)}</strong><span class="${resultClass}">${summary}${pingResult.results.length ? ` · cél IP: ${pingResult.results.map((result) => esc(result.address)).join(", ")}` : ""}</span>${pingResult.message ? `<span class="ping-failure">${esc(pingResult.message)}</span>` : ""}${details}`;
+}
+
+function statusLabel(status) {
+  return ({
+    running: "Fut",
+    exited: "Leállítva",
+    dead: "Hibás/leállt",
+    created: "Létrehozva",
+    paused: "Szüneteltetve",
+    restarting: "Újraindul",
+  })[status] || "Ismeretlen állapot";
 }
 
 function showNodeTooltip(name, event) {
@@ -650,7 +708,7 @@ function showNodeTooltip(name, event) {
   const links = state.links.filter((link) => link.endpoints.some((endpoint) => endpoint.node === name));
   const addresses = Object.entries(node.ips || {}).map(([iface, ip]) => `${iface}: ${ip}`);
   const tooltip = $("#node-tooltip");
-  const status = node.status === "running" ? "Fut" : node.status === "exited" || node.status === "dead" ? "Leállítva" : "Ismeretlen állapot";
+  const status = statusLabel(node.status);
   tooltip.innerHTML = `<strong>${esc(node.name)}</strong><span>Állapot: ${status}</span><span>Csatlakozók: ${esc((node.interfaces || []).join(", ") || "nincs")}</span><span>IP-címek: ${addresses.length ? addresses.map(esc).join("<br>") : "nincs ismert IP"}</span><span>Kapcsolatok: ${links.length ? links.map((link) => esc(link.name)).join(", ") : "nincs"}</span>`;
   const bounds = $("#topology-wrap").getBoundingClientRect();
   const x = Math.min(Math.max(event.clientX - bounds.left + 12, 8), bounds.width - 230);
@@ -661,14 +719,14 @@ function showNodeTooltip(name, event) {
 }
 
 function clearSelection() {
-  selectedNode = null;
+  pingResult = null;
   $("#node-tooltip").hidden = true;
   updateReachabilityView();
 }
 
 $("#topology").addEventListener("pointerdown", (event) => {
   if (event.button !== 0) return;
-  if (pickingDevice || pickingConnect) return;
+  if (pickingDevice || pickingConnect || pingPickStep) return;
   const node = event.target.closest(".topology-node");
   if (!node) return;
   event.preventDefault();
@@ -703,10 +761,7 @@ $("#topology").addEventListener("pointerup", (event) => {
   const { name, moved } = dragState;
   $("#topology").querySelector(`[data-node="${CSS.escape(name)}"]`)?.classList.remove("dragging");
   dragState = null;
-  if (!moved) {
-    selectedNode = selectedNode === name ? null : name;
-    updateReachabilityView();
-  }
+  if (!moved) $("#node-tooltip").hidden = true;
 });
 $("#topology").addEventListener("pointercancel", () => {
   if (dragState) $("#topology").querySelector(`[data-node="${CSS.escape(dragState.name)}"]`)?.classList.remove("dragging");
@@ -717,6 +772,12 @@ $("#topology-wrap").addEventListener("pointerleave", () => {
 });
 $("#topology").addEventListener("click", (event) => {
   const node = event.target.closest(".topology-node");
+  if (node && pingPickStep) {
+    event.preventDefault();
+    event.stopPropagation();
+    choosePingNode(node.dataset.node);
+    return;
+  }
   if (node && pickingConnect) {
     event.preventDefault();
     event.stopPropagation();
@@ -737,6 +798,10 @@ $("#topology").addEventListener("click", (event) => {
     setDevicePicker(false);
     return;
   }
+  if (!node && pingPickStep) {
+    setPingPicker(false);
+    return;
+  }
   if (!node) clearSelection();
 });
 $("#topology").addEventListener("keydown", (event) => {
@@ -751,17 +816,18 @@ $("#topology").addEventListener("keydown", (event) => {
       chooseDevice(node.dataset.node);
       return;
     }
-    selectedNode = selectedNode === node.dataset.node ? null : node.dataset.node;
-    updateReachabilityView();
+    if (pingPickStep) choosePingNode(node.dataset.node);
   }
 });
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
     if (pickingConnect) setConnectPicker(false);
     else if (pickingDevice) setDevicePicker(false);
+    else if (pingPickStep) setPingPicker(false);
     else clearSelection();
   }
 });
+$("#ping-button").addEventListener("click", () => setPingPicker(!pingPickStep));
 async function refreshState() {
   try {
     const response = await fetch("/api/state", { cache: "no-store" });

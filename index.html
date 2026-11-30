@@ -33,7 +33,7 @@
       <section class="panel topology-panel">
         <div class="panel-heading">
           <div><p class="eyebrow">HÁLÓZATI TÉRKÉP</p><h2>Topológia</h2></div>
-          <span class="legend">Kattints egy gépre az elérhetőség vizsgálatához · húzd az átrendezéshez</span>
+          <span class="legend">Ping gombbal válassz két gépet · húzd az átrendezéshez</span>
         </div>
         <div class="topology-wrap" id="topology-wrap">
           <svg id="topology" role="img" aria-label="Interaktív hálózati topológia"></svg>
@@ -45,6 +45,7 @@
         </div>
         <div class="topology-controls">
           <button id="connect-button" class="connect-button" type="button">Connect</button>
+          <button id="ping-button" class="ping-button" type="button">Ping</button>
           <span id="connect-picker-status" class="connect-picker-status" role="status" hidden></span>
         </div>
         <section id="terminal-panel" class="terminal-panel" aria-label="Kathará shell" hidden>

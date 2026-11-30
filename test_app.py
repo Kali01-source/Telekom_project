@@ -1,4 +1,3 @@
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -33,14 +32,64 @@ class LabStateTests(unittest.TestCase):
         self.assertIn("lab.conf", result["error"])
         self.assertEqual(result["nodes"][0]["name"], "r1")
 
-    def test_docker_inventory_command_is_read_only(self):
-        with patch.object(app.shutil, "which", return_value="/usr/bin/docker"), patch.object(
-            app.subprocess, "run",
-            return_value=type("Result", (), {"returncode": 0, "stdout": json.dumps({"Names": "lab_r1_1", "State": "running"})})(),
-        ) as run:
-            result = app._container_status({"r1"}, "lab")
-        self.assertEqual(result, {"r1": "running"})
-        self.assertEqual(run.call_args.args[0][:3], ["docker", "ps", "-a"])
+    def test_kathara_inventory_reports_running_device_status(self):
+        output = """\
+╔══════════════════════════════════════════════════════════════════════════════╗
+║ LAB HASH               ║ USER    ║ DEVICE NAME ║ STATUS  ║ CPU % ║ MEM USAGE ║
+╠════════════════════════╬═════════╬═════════════╬═════════╬═══════╬═══════════╣
+║ abc123                 ║ kathara ║ r1          ║ running ║ 0.00% ║ 1 MB      ║
+║ abc123                 ║ kathara ║ r2          ║ exited  ║ 0.00% ║ 0 B       ║
+╚════════════════════════╩═════════╩═════════════╩═════════╩═══════╩═══════════╝
+"""
+        with tempfile.TemporaryDirectory() as temp, patch.object(app, "LAB_DIR", Path(temp)), \
+             patch.object(app.shutil, "which", return_value="/usr/bin/kathara"), patch.object(
+                 app.subprocess, "run",
+                 return_value=type("Result", (), {"returncode": 0, "stdout": output})(),
+             ) as run:
+            result = app._container_status({"r1", "r2", "r3"})
+        self.assertEqual(result, {"r1": "running", "r2": "exited"})
+        self.assertEqual(run.call_args.args[0], ["/usr/bin/kathara", "linfo", "-d", str(Path(temp))])
+
+    def test_ping_runs_from_source_to_live_target_ipv4(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "lab.conf").write_text("r1[0]=lan\npc1[0]=lan\n", encoding="utf-8")
+            address_result = type("Result", (), {
+                "returncode": 0,
+                "stdout": "2: eth0 inet 192.0.2.15/24 brd 192.0.2.255 scope global eth0\n",
+                "stderr": "",
+            })()
+            ping_result = type("Result", (), {
+                "returncode": 0,
+                "stdout": "1 packets transmitted, 1 received",
+                "stderr": "",
+            })()
+            with patch.object(app, "LAB_DIR", root), patch.object(
+                app, "_run_kathara_exec", side_effect=[address_result, ping_result],
+            ) as run:
+                result = app.test_ping("r1", "pc1")
+        self.assertTrue(result["reachable"])
+        self.assertEqual(result["results"][0]["address"], "192.0.2.15")
+        self.assertEqual(run.call_args_list[0].args, ("pc1", ["ip", "-o", "-4", "addr", "show", "scope", "global"]))
+        self.assertEqual(run.call_args_list[1].args, ("r1", ["ping", "-n", "-c", "1", "-W", "2", "192.0.2.15"]))
+
+    def test_ping_rejects_same_device_and_missing_lab_machine(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(app, "LAB_DIR", Path(temp)):
+            (Path(temp) / "lab.conf").write_text("r1[0]=lan\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "különböző gép"):
+                app.test_ping("r1", "r1")
+            with self.assertRaisesRegex(ValueError, "nem szerepel"):
+                app.test_ping("r1", "missing")
+
+    def test_handler_swallows_client_disconnect_while_writing(self):
+        handler = object.__new__(app.Handler)
+
+        class BrokenWriter:
+            def write(self, _content):
+                raise BrokenPipeError()
+
+        handler.wfile = BrokenWriter()
+        handler._write_body(b"response")
 
     def test_start_lab_uses_configured_lab_directory(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -18,13 +18,13 @@ Ha a `KATHARA_LAB_DIR` nincs megadva, a program a projektmappában keresi a `lab
 
 - A `lab.conf` gép-interfész és link hozzárendelései.
 - IP-címek a `<gép>.startup` fájl `ip addr add ... dev ...` vagy `ifconfig` soraiból.
-- Konténerállapot a Docker `ps -a` lekérdezéséből, ha a Docker CLI elérhető. Ez lekérdezés; nincs konténermódosító Docker-művelet.
+- Gépállapot a Kathará `linfo -d <lab mappa>` lekérdezéséből, így a Kathará által beállított konténer-backenddel egyezik.
 - A böngésző öt másodpercenként automatikusan frissíti a nézetet.
 - Az alkalmazás induláskor elindítja a konfigurált labor gépeit `kathara lstart` segítségével.
 - A felső `Wipe és kilépés` gomb megerősítés után lefuttatja a `kathara wipe --force` parancsot, majd leállítja a webalkalmazást.
 - Az alkalmazás normál leállásakor, `Ctrl+C`, `SIGTERM`, `SIGHUP` vagy `SIGQUIT` esetén is megpróbálja lefuttatni a wipe-ot. A `SIGKILL`, gépleállás vagy áramkimaradás nem teszi lehetővé leállítási takarítókód futtatását.
 - Az eszköz fölé vitt kurzor megmutatja az interfészeket, IP-címeket és laborlinkeket. Húzással átrendezhető az ábra.
-- Bal kattintásra a labor linkjeiből számított (nem valódi pinget futtató) elérhetőség jelenik meg; elérhetetlen eszközök elhalványulnak. Háttérkattintás vagy `Esc` visszaállítja az alapnézetet.
+- A `Ping` gombbal válaszd ki a kiinduló, majd a célgépet. A program a cél élő IPv4-címeit lekérdezi, majd a kiinduló gépből valódi `ping` próbát futtat; az eredményt a topológia alatt mutatja. A kiválasztást háttérkattintás vagy `Esc` megszakítja.
 - A parancsgenerátor célgép mezője melletti „Kijelölés az ábrán” gombbal a topológiára kattintva választható ki a célgép. A kijelölési mód `Esc`-pel vagy háttérkattintással megszakítható.
 - A topológia alatti `Connect` gombbal válaszd ki a gépet: a felület azon a gépen nyit `kathara connect` interaktív shellt.
 - A parancsgenerátor `Execute` gombja a kiválasztott gépen futtatja a támogatott konfiguráció parancsait `kathara exec` segítségével.
