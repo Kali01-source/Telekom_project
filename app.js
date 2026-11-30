@@ -6,6 +6,7 @@ let pickingConnect = false;
 let extraTopologyHeight = 0;
 let connectSessionId = null;
 let terminalPollTimer = null;
+let terminalRawOutput = "";
 
 const forms = {
   ipv4: {
@@ -64,6 +65,61 @@ const forms = {
 
 function esc(value) {
   return String(value).replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
+}
+function terminalText(raw) {
+  let text = "";
+  for (let i = 0; i < raw.length;) {
+    const code = raw.charCodeAt(i);
+    if (code === 0x1b) {
+      const next = raw[i + 1];
+      if (!next) break;
+      if (next === "[") {
+        let end = i + 2;
+        while (end < raw.length && !(raw.charCodeAt(end) >= 0x40 && raw.charCodeAt(end) <= 0x7e)) end++;
+        if (end === raw.length) break;
+        i = end + 1;
+        continue;
+      }
+      if (["]", "P", "X", "^", "_"].includes(next)) {
+        let end = i + 2;
+        let terminated = false;
+        while (end < raw.length) {
+          if (next === "]" && raw.charCodeAt(end) === 0x07) {
+            end++;
+            terminated = true;
+            break;
+          }
+          if (raw.charCodeAt(end) === 0x1b && raw[end + 1] === "\\") {
+            end += 2;
+            terminated = true;
+            break;
+          }
+          end++;
+        }
+        if (!terminated) break;
+        i = end;
+        continue;
+      }
+      i += 2;
+      continue;
+    }
+    if (code === 0x07 || (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) || code === 0x7f) {
+      i++;
+      continue;
+    }
+    if (raw[i] === "\r") {
+      if (raw[i + 1] === "\n") {
+        text += "\n";
+        i += 2;
+      } else {
+        i++;
+      }
+      continue;
+    }
+    text += raw[i];
+    i++;
+  }
+  return text;
 }
 function machineOptions(selected) {
   const nodes = state.nodes.length ? state.nodes : [{ name: "r1" }, { name: "pc1" }, { name: "sw1" }];
@@ -147,6 +203,7 @@ async function openConnectShell(device) {
     connectSessionId = result.sessionId;
     $("#terminal-title").textContent = `${device} — kathara connect`;
     $("#terminal-status").textContent = "Csatlakozva";
+    terminalRawOutput = "";
     $("#terminal-output").textContent = "";
     $("#terminal-panel").hidden = false;
     $("#connect-picker-status").hidden = true;
@@ -168,7 +225,8 @@ async function pollConnectShell() {
     if (!response.ok) throw new Error(result.error || "Shell kapcsolat megszakadt.");
     if (result.output) {
       const output = $("#terminal-output");
-      output.textContent = (output.textContent + result.output).slice(-200000);
+      terminalRawOutput = (terminalRawOutput + result.output).slice(-200000);
+      output.textContent = terminalText(terminalRawOutput);
       output.scrollTop = output.scrollHeight;
     }
     if (result.exited) {
@@ -245,6 +303,28 @@ $("#config-form").addEventListener("submit", (event) => {
   });
 });
 $("#connect-button").addEventListener("click", () => setConnectPicker(!pickingConnect));
+$("#wipe-exit-button").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  const confirmed = window.confirm(
+    "A kathara wipe törli a jelenlegi felhasználó ÖSSZES Kathará eszközét és collision domainjét, nem csak ezt a labort, majd leállítja a webalkalmazást. Folytatod?",
+  );
+  if (!confirmed) return;
+  button.disabled = true;
+  button.textContent = "Wipe folyamatban…";
+  try {
+    const response = await fetch("/api/wipe", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "A Kathará wipe sikertelen; az alkalmazás leáll.");
+    button.textContent = "Leállítás…";
+  } catch (error) {
+    button.textContent = "Leállítás…";
+    window.alert(error.message);
+  }
+});
 $("#close-terminal").addEventListener("click", closeConnectShell);
 $("#terminal-form").addEventListener("submit", async (event) => {
   event.preventDefault();

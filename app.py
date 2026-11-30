@@ -40,6 +40,8 @@ MACHINE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,63}$")
 _PTY_SESSIONS: dict[str, dict] = {}
 _PTY_LOCK = threading.Lock()
 _LOG_LOCK = threading.Lock()
+_WIPE_LOCK = threading.Lock()
+_WIPE_COMPLETED = False
 
 
 def _read_lab_machines() -> set[str]:
@@ -368,6 +370,62 @@ def start_lab() -> None:
         raise RuntimeError(f"A kathara lstart sikertelen (kilépési kód: {result.returncode}).")
 
 
+def wipe_kathara() -> None:
+    global _WIPE_COMPLETED
+    with _WIPE_LOCK:
+        if _WIPE_COMPLETED:
+            return
+        kathara = shutil.which("kathara")
+        if not kathara:
+            raise RuntimeError("A Kathará CLI (kathara) nem található a PATH-ban; a wipe nem hajtható végre.")
+        try:
+            result = subprocess.run(
+                [kathara, "wipe", "--force"],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("A kathara wipe 120 másodperc után időtúllépéssel leállt.") from exc
+        except OSError as exc:
+            raise RuntimeError(f"A kathara wipe nem indítható: {exc}") from exc
+        if result.returncode:
+            details = (result.stderr or result.stdout).strip()
+            message = f"A kathara wipe sikertelen (kilépési kód: {result.returncode})."
+            raise RuntimeError(f"{message} {details[:1000]}" if details else message)
+        _WIPE_COMPLETED = True
+        print("A Kathará wipe sikeresen lefutott.", flush=True)
+
+
+def _wipe_on_exit() -> None:
+    _stop_all_connect_shells()
+    try:
+        wipe_kathara()
+    except RuntimeError as exc:
+        print(f"Kilépéskori Kathará wipe hiba: {exc}", flush=True)
+
+
+def _exit_on_signal(signum: int, _frame: object) -> None:
+    raise SystemExit(128 + signum)
+
+
+def _install_shutdown_cleanup() -> None:
+    atexit.register(_wipe_on_exit)
+    for name in ("SIGTERM", "SIGHUP", "SIGQUIT"):
+        signum = getattr(signal, name, None)
+        if signum is not None:
+            signal.signal(signum, _exit_on_signal)
+
+
+def _schedule_server_shutdown(server: ThreadingHTTPServer) -> None:
+    def shutdown() -> None:
+        time.sleep(0.3)
+        server.shutdown()
+
+    threading.Thread(target=shutdown, name="server-shutdown", daemon=True).start()
+
+
 def _read_machine_ips(machine: str) -> dict[str, str]:
     result: dict[str, str] = {}
     candidates = [LAB_DIR / f"{machine}.startup", LAB_DIR / machine / "startup"]
@@ -598,6 +656,16 @@ class Handler(BaseHTTPRequestHandler):
                 result = execute_generated(payload.get("kind"), payload.get("values"))
                 self._send_json(200 if result["ok"] else 422, result)
                 return
+            if path == "/api/wipe":
+                _stop_all_connect_shells()
+                try:
+                    wipe_kathara()
+                except RuntimeError as exc:
+                    self._send_json(503, {"error": str(exc), "shuttingDown": True})
+                else:
+                    self._send_json(200, {"ok": True, "shuttingDown": True})
+                _schedule_server_shutdown(self.server)
+                return
             if path == "/api/connect":
                 session_id = start_connect(payload.get("device"))
                 self._send_json(201, {"sessionId": session_id})
@@ -626,10 +694,15 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    _install_shutdown_cleanup()
     try:
         start_lab()
     except RuntimeError as exc:
         raise SystemExit(str(exc)) from exc
     print(f"Kathará Topológia: http://{HOST}:{PORT}")
     print(f"Labor könyvtár: {LAB_DIR}")
-    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()

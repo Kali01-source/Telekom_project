@@ -69,6 +69,29 @@ class LabStateTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "lstart sikertelen"):
                     app.start_lab()
 
+    def test_wipe_uses_current_user_scope_and_runs_only_once(self):
+        success = type("Result", (), {"returncode": 0, "stderr": "", "stdout": ""})()
+        with patch.object(app, "_WIPE_COMPLETED", False), \
+             patch.object(app.shutil, "which", return_value="/usr/bin/kathara"), \
+             patch.object(app.subprocess, "run", return_value=success) as run:
+            app.wipe_kathara()
+            app.wipe_kathara()
+        run.assert_called_once_with(
+            ["/usr/bin/kathara", "wipe", "--force"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+
+    def test_wipe_surfaces_failure(self):
+        failure = type("Result", (), {"returncode": 1, "stderr": "permission denied", "stdout": ""})()
+        with patch.object(app, "_WIPE_COMPLETED", False), \
+             patch.object(app.shutil, "which", return_value="/usr/bin/kathara"), \
+             patch.object(app.subprocess, "run", return_value=failure):
+            with self.assertRaisesRegex(RuntimeError, "permission denied"):
+                app.wipe_kathara()
+
     def test_build_commands_is_allowlisted_and_checks_lab_machine(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
