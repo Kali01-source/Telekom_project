@@ -2,7 +2,10 @@ const $ = (selector) => document.querySelector(selector);
 let state = { nodes: [], links: [], source: "demo" };
 let activeType = "ipv4";
 let pickingDevice = false;
+let pickingConnect = false;
 let extraTopologyHeight = 0;
+let connectSessionId = null;
+let terminalPollTimer = null;
 
 const forms = {
   ipv4: {
@@ -85,12 +88,12 @@ function renderForm(type) {
     else if (field.type === "node") input = `<div class="device-field-control"><select id="f-${field.key}" name="${field.key}">${machineOptions(field.value)}</select><button class="pick-device-button" type="button" data-pick-device="${field.key}">Kijelölés az ábrán</button></div>`;
     else input = `<input id="f-${field.key}" name="${field.key}" placeholder="${esc(field.placeholder || "")}" value="${esc(field.value || "")}" spellcheck="false">`;
     return `<div class="${cls}"><label for="f-${field.key}">${esc(field.label)}</label>${input}${field.help ? `<small>${esc(field.help)}</small>` : ""}</div>`;
-  }).join("")}</div><p id="device-picker-status" class="device-picker-status" role="status" hidden></p><div class="generate-row"><button type="submit" class="generate-button">Parancs generálása</button><span class="validation" id="validation" role="alert"></span></div>`;
-  $("#command-result").textContent = "Töltsd ki a mezőket, majd generáld le a kézzel futtatható parancsot.";
+  }).join("")}</div><p id="device-picker-status" class="device-picker-status" role="status" hidden></p><div class="generate-row"><button type="submit" class="generate-button">Execute</button><span class="validation" id="validation" role="alert"></span></div>`;
   setDevicePicker(false);
 }
 function setDevicePicker(active, message = "") {
   pickingDevice = active;
+  if (active && pickingConnect) setConnectPicker(false);
   if (active && selectedNode) clearSelection();
   const svg = $("#topology");
   svg.classList.toggle("picking-device", active);
@@ -118,86 +121,91 @@ function chooseDevice(name) {
   setDevicePicker(false);
   $("#node-tooltip").hidden = true;
 }
+function setConnectPicker(active) {
+  if (active && pickingDevice) setDevicePicker(false);
+  pickingConnect = active;
+  const svg = $("#topology");
+  svg.classList.toggle("picking-connect", active);
+  svg.querySelectorAll(".topology-node").forEach((node) => node.classList.toggle("pick-target", active));
+  $("#connect-button").textContent = active ? "Mégse" : "Connect";
+  $("#connect-picker-status").hidden = !active;
+  $("#connect-picker-status").textContent = active ? "Válassz egy eszközt a topológián (Esc: mégse)." : "";
+}
+async function openConnectShell(device) {
+  setConnectPicker(false);
+  $("#connect-button").disabled = true;
+  $("#connect-picker-status").hidden = false;
+  $("#connect-picker-status").textContent = `${device} shell indítása…`;
+  try {
+    const response = await fetch("/api/connect", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ device }),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "A Kathará shell nem indítható.");
+    connectSessionId = result.sessionId;
+    $("#terminal-title").textContent = `${device} — kathara connect`;
+    $("#terminal-status").textContent = "Csatlakozva";
+    $("#terminal-output").textContent = "";
+    $("#terminal-panel").hidden = false;
+    $("#connect-picker-status").hidden = true;
+    $("#terminal-input").focus();
+    terminalPollTimer = setInterval(pollConnectShell, 250);
+    await pollConnectShell();
+  } catch (error) {
+    $("#connect-picker-status").textContent = error.message;
+    $("#connect-picker-status").hidden = false;
+  } finally {
+    $("#connect-button").disabled = false;
+  }
+}
+async function pollConnectShell() {
+  if (!connectSessionId) return;
+  try {
+    const response = await fetch(`/api/connect/${encodeURIComponent(connectSessionId)}/output`, { cache: "no-store" });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "Shell kapcsolat megszakadt.");
+    if (result.output) {
+      const output = $("#terminal-output");
+      output.textContent = (output.textContent + result.output).slice(-200000);
+      output.scrollTop = output.scrollHeight;
+    }
+    if (result.exited) {
+      $("#terminal-status").textContent = "A shell lezárult";
+      clearInterval(terminalPollTimer);
+      terminalPollTimer = null;
+    }
+  } catch (error) {
+    $("#terminal-status").textContent = error.message;
+    clearInterval(terminalPollTimer);
+    terminalPollTimer = null;
+  }
+}
+async function closeConnectShell() {
+  if (terminalPollTimer) clearInterval(terminalPollTimer);
+  terminalPollTimer = null;
+  const sessionId = connectSessionId;
+  if (sessionId) {
+    try {
+      const response = await fetch(`/api/connect/${encodeURIComponent(sessionId)}/close`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      if (!response.ok) throw new Error("A shell munkamenet nem zárható le.");
+    } catch (error) {
+      $("#terminal-status").textContent = error.message;
+      terminalPollTimer = setInterval(pollConnectShell, 250);
+      return;
+    }
+  }
+  connectSessionId = null;
+  $("#terminal-panel").hidden = true;
+}
 function getValues(form) {
   return Object.fromEntries(new FormData(form).entries());
 }
-function validInterface(value) {
-  return /^[A-Za-z0-9_.:-]{1,15}$/.test(value);
-}
-function ipv4(value, cidr = false) {
-  const parts = value.split("/");
-  if (parts.length > (cidr ? 2 : 1) || (cidr && parts.length !== 2)) return false;
-  const octets = parts[0].split(".");
-  if (octets.length !== 4 || octets.some((part) => !/^\d{1,3}$/.test(part) || Number(part) > 255)) return false;
-  return !cidr || (/^\d{1,2}$/.test(parts[1]) && Number(parts[1]) <= 32);
-}
-function requireValue(value, label) {
-  if (!value || /[\s;&|`$<>]/.test(value)) throw new Error(`${label}: adj meg egy érvényes értéket.`);
-}
-function port(value, label) {
-  if (!/^\d{1,5}$/.test(value) || Number(value) < 1 || Number(value) > 65535) throw new Error(`${label}: 1 és 65535 közötti port szükséges.`);
-}
-function generate(type, v) {
-  const iface = (key = "interface") => {
-    requireValue(v[key], "Interfész");
-    if (!validInterface(v[key])) throw new Error("Érvénytelen interfésznév.");
-    return v[key];
-  };
-  const target = () => { requireValue(v.device, "Célgép"); return `# Futtatás a(z) ${v.device} gépen`; };
-  if (type === "ipv4") {
-    const name = iface();
-    if (v.mode === "dhcp") return `${target()}\nudhcpc -i ${name}`;
-    requireValue(v.address, "IPv4 cím");
-    if (!ipv4(v.address, true)) throw new Error("IPv4 cím/prefix formátum szükséges (például 192.168.1.10/24).");
-    return `${target()}\nip link set dev ${name} up\nip addr add ${v.address} dev ${name}`;
-  }
-  if (type === "route") {
-    requireValue(v.destination, "Célhálózat"); requireValue(v.gateway, "Következő ugrás");
-    if (!ipv4(v.destination, true) || !ipv4(v.gateway)) throw new Error("Érvényes IPv4 CIDR célhálózat és IPv4 gateway szükséges.");
-    const via = v.interface ? ` dev ${iface()}` : "";
-    return `${target()}\nip route add ${v.destination} via ${v.gateway}${via}`;
-  }
-  if (type === "firewall") {
-    if (v.port) port(v.port, "Célport");
-    if (v.port && !["tcp", "udp"].includes(v.protocol)) throw new Error("Portszabályhoz TCP vagy UDP protokollt válassz.");
-    if (v.source && !ipv4(v.source, true)) throw new Error("A forrás érvényes IPv4 CIDR legyen.");
-    const parts = ["iptables -A", v.chain, v.protocol ? `-p ${v.protocol}` : "", v.source ? `-s ${v.source}` : "", v.port ? `--dport ${v.port}` : "", "-j", v.action].filter(Boolean);
-    return `${target()}\n${parts.join(" ")}`;
-  }
-  if (type === "nat") {
-    const name = iface();
-    if (v.source && !ipv4(v.source, true)) throw new Error("A belső hálózat érvényes IPv4 CIDR legyen.");
-    return `${target()}\n# IPv4 továbbítás engedélyezése (futásidejű beállítás)\nsysctl -w net.ipv4.ip_forward=1\niptables -t nat -A POSTROUTING${v.source ? ` -s ${v.source}` : ""} -o ${name} -j MASQUERADE`;
-  }
-  if (type === "forward") {
-    port(v.externalPort, "Külső port");
-    const [address, targetPort, extra] = v.target.split(":");
-    if (extra !== undefined || !ipv4(address) || !/^\d{1,5}$/.test(targetPort || "") || Number(targetPort) < 1 || Number(targetPort) > 65535) throw new Error("A cél IPv4:port formátumú legyen (például 192.168.1.10:80).");
-    const input = v.interface ? ` -i ${iface()}` : "";
-    return `${target()}\nsysctl -w net.ipv4.ip_forward=1\niptables -t nat -A PREROUTING${input} -p ${v.protocol} --dport ${v.externalPort} -j DNAT --to-destination ${address}:${targetPort}\niptables -A FORWARD -p ${v.protocol} -d ${address} --dport ${targetPort} -j ACCEPT`;
-  }
-  if (type === "stp") {
-    requireValue(v.bridge, "Bridge név");
-    if (!validInterface(v.bridge) || !v.interfaces.trim()) throw new Error("Érvényes bridge és legalább egy interfész szükséges.");
-    const interfaces = v.interfaces.trim().split(/\s+/);
-    if (interfaces.some((name) => !validInterface(name))) throw new Error("Érvénytelen interfésznév.");
-    return `${target()}\nip link add name ${v.bridge} type bridge stp_state 1\n${interfaces.map((name) => `ip link set dev ${name} master ${v.bridge}`).join("\n")}\nip link set dev ${v.bridge} up`;
-  }
-  if (type === "ospf") {
-    requireValue(v.process, "OSPF folyamat"); requireValue(v.network, "Hirdetett hálózat"); requireValue(v.area, "Area ID");
-    if (!/^\d+$/.test(v.process) || !ipv4(v.network, true) || !ipv4(v.area) || (v.routerId && !ipv4(v.routerId))) throw new Error("Ellenőrizd a process ID-t, az IPv4 CIDR hálózatot és az area/router ID IPv4 címeket.");
-    return `${target()}\n# FRRouting vtysh – a gépen az FRR-nek telepítve kell lennie\nvtysh <<'EOF'\nconfigure terminal\nrouter ospf ${v.process}\n${v.routerId ? ` ospf router-id ${v.routerId}\n` : ""} network ${v.network} area ${v.area}\nend\nwrite memory\nEOF`;
-  }
-  if (type === "dns") {
-    requireValue(v.server, "DNS szerver");
-    if (!ipv4(v.server)) throw new Error("Érvényes IPv4 DNS szerver szükséges.");
-    if (v.search && !/^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*$/.test(v.search)) throw new Error("Érvényes DNS keresési tartomány szükséges.");
-    const search = v.search ? `\nresolvectl domain ${iface("interface")} ${v.search}` : "";
-    return `${target()}\nresolvectl dns ${iface()} ${v.server}${search}`;
-  }
-  return "";
-}
-
 $("#config-nav").addEventListener("click", (event) => {
   const tab = event.target.closest("[data-type]");
   if (tab) renderForm(tab.dataset.type);
@@ -208,17 +216,69 @@ $("#config-form").addEventListener("click", (event) => {
 });
 $("#config-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  const message = $("#validation");
-  message.textContent = "";
-  try { $("#command-result").textContent = generate(activeType, getValues(event.currentTarget)); }
-  catch (error) { message.textContent = error.message; }
+  const validation = $("#validation");
+  const resultPanel = $("#execution-result");
+  const resultMessage = $("#execution-message");
+  const button = event.currentTarget.querySelector('[type="submit"]');
+  validation.textContent = "";
+  resultPanel.classList.remove("error");
+  resultPanel.hidden = false;
+  resultMessage.textContent = "Parancsok végrehajtása…";
+  button.disabled = true;
+  fetch("/api/execute", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ kind: activeType, values: getValues(event.currentTarget) }),
+  }).then(async (response) => {
+    const result = await response.json();
+    if (!response.ok && result.error) throw new Error(result.error);
+    const failed = result.results.filter((item) => !item.ok);
+    resultPanel.classList.toggle("error", failed.length > 0);
+    resultMessage.textContent = failed.length
+      ? `${result.machine}: ${result.results.length} parancsból ${failed.length} hibával zárult: ${failed[0].error || failed[0].command}`
+      : `${result.results.length} parancs sikeresen lefutott a(z) ${result.machine} gépen. Napló: commands.log`;
+  }).catch((error) => {
+    validation.textContent = error.message;
+    resultPanel.hidden = true;
+  }).finally(() => {
+    button.disabled = false;
+  });
 });
-$("#copy-command").addEventListener("click", async () => {
+$("#connect-button").addEventListener("click", () => setConnectPicker(!pickingConnect));
+$("#close-terminal").addEventListener("click", closeConnectShell);
+$("#terminal-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const input = $("#terminal-input");
+  if (!connectSessionId || !input.value) return;
+  const data = `${input.value}\n`;
+  input.value = "";
   try {
-    await navigator.clipboard.writeText($("#command-result").textContent);
-    $("#copy-command span").textContent = "Másolva";
-    setTimeout(() => { $("#copy-command span").textContent = "Másolás"; }, 1200);
-  } catch { $("#copy-command span").textContent = "Nem sikerült"; }
+    const response = await fetch(`/api/connect/${encodeURIComponent(connectSessionId)}/input`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ data }),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "A shell input nem küldhető el.");
+    input.focus();
+  } catch (error) {
+    $("#terminal-status").textContent = error.message;
+  }
+});
+$("#terminal-input").addEventListener("keydown", async (event) => {
+  if (!connectSessionId || !event.ctrlKey || !["c", "d"].includes(event.key.toLowerCase())) return;
+  event.preventDefault();
+  const data = event.key.toLowerCase() === "c" ? "\u0003" : "\u0004";
+  try {
+    const response = await fetch(`/api/connect/${encodeURIComponent(connectSessionId)}/input`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ data }),
+    });
+    if (!response.ok) throw new Error("A vezérlőkarakter nem küldhető el.");
+  } catch (error) {
+    $("#terminal-status").textContent = error.message;
+  }
 });
 
 function renderTopology() {
@@ -305,6 +365,7 @@ function renderTopology() {
   updateTopologyGeometry();
   updateReachabilityView();
   if (pickingDevice) setDevicePicker(true);
+  if (pickingConnect) setConnectPicker(true);
 }
 
 const nodePositions = new Map();
@@ -527,7 +588,7 @@ function clearSelection() {
 
 $("#topology").addEventListener("pointerdown", (event) => {
   if (event.button !== 0) return;
-  if (pickingDevice) return;
+  if (pickingDevice || pickingConnect) return;
   const node = event.target.closest(".topology-node");
   if (!node) return;
   event.preventDefault();
@@ -576,10 +637,20 @@ $("#topology-wrap").addEventListener("pointerleave", () => {
 });
 $("#topology").addEventListener("click", (event) => {
   const node = event.target.closest(".topology-node");
+  if (node && pickingConnect) {
+    event.preventDefault();
+    event.stopPropagation();
+    openConnectShell(node.dataset.node);
+    return;
+  }
   if (node && pickingDevice) {
     event.preventDefault();
     event.stopPropagation();
     chooseDevice(node.dataset.node);
+    return;
+  }
+  if (!node && pickingConnect) {
+    setConnectPicker(false);
     return;
   }
   if (!node && pickingDevice) {
@@ -592,6 +663,10 @@ $("#topology").addEventListener("keydown", (event) => {
   const node = event.target.closest(".topology-node");
   if (node && (event.key === "Enter" || event.key === " ")) {
     event.preventDefault();
+    if (pickingConnect) {
+      openConnectShell(node.dataset.node);
+      return;
+    }
     if (pickingDevice) {
       chooseDevice(node.dataset.node);
       return;
@@ -602,7 +677,8 @@ $("#topology").addEventListener("keydown", (event) => {
 });
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
-    if (pickingDevice) setDevicePicker(false);
+    if (pickingConnect) setConnectPicker(false);
+    else if (pickingDevice) setDevicePicker(false);
     else clearSelection();
   }
 });

@@ -1,13 +1,23 @@
 #!/usr/bin/env python3
-"""Read-only Kathara topology viewer and network command generator."""
+"""Local Kathara topology viewer with lab-scoped command execution."""
 
 from __future__ import annotations
 
+import errno
+import atexit
+import ipaddress
 import json
 import os
+import pty
 import re
+import secrets
+import select
+import shlex
 import shutil
+import signal
 import subprocess
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
@@ -16,6 +26,7 @@ ROOT = Path(__file__).resolve().parent
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8000"))
 LAB_DIR = Path(os.environ.get("KATHARA_LAB_DIR", ROOT)).expanduser().resolve()
+COMMAND_LOG = ROOT / "commands.log"
 MACHINE_LINK_RE = re.compile(r"^\s*([A-Za-z0-9_.-]+)\[(\d+)\]\s*=\s*(.*?)\s*$")
 IP_COMMAND_RE = re.compile(
     r"\bip\s+(?:addr(?:ess)?\s+add)\s+"
@@ -25,6 +36,311 @@ IFCONFIG_RE = re.compile(
     r"\bifconfig\s+([A-Za-z0-9_.:-]+)\s+"
     r"(\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?)"
 )
+MACHINE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,63}$")
+_PTY_SESSIONS: dict[str, dict] = {}
+_PTY_LOCK = threading.Lock()
+_LOG_LOCK = threading.Lock()
+
+
+def _read_lab_machines() -> set[str]:
+    conf = LAB_DIR / "lab.conf"
+    if not _safe_lab_file(conf):
+        return set()
+    machines = set()
+    for line in conf.read_text(errors="replace").splitlines():
+        match = MACHINE_LINK_RE.match(line)
+        if match and match.group(3).split("#", 1)[0].strip():
+            machines.add(match.group(1))
+    return machines
+
+
+def _require_machine(machine: object) -> str:
+    if not isinstance(machine, str) or not MACHINE_NAME_RE.fullmatch(machine):
+        raise ValueError("Érvénytelen gépnév.")
+    if machine not in _read_lab_machines():
+        raise ValueError("A kiválasztott gép nem szerepel a konfigurált labor lab.conf fájljában.")
+    return machine
+
+
+def _value(values: dict, key: str, label: str, pattern: re.Pattern | None = None, required: bool = True) -> str:
+    value = values.get(key, "")
+    if not isinstance(value, str) or (required and not value) or (not required and not value):
+        if required:
+            raise ValueError(f"{label}: kötelező mező.")
+        return ""
+    if pattern and not pattern.fullmatch(value):
+        raise ValueError(f"{label}: érvénytelen formátum.")
+    return value
+
+
+def _ipv4(value: str, label: str, network: bool = False) -> str:
+    try:
+        parsed = ipaddress.ip_network(value, strict=False) if network else ipaddress.ip_address(value)
+    except ValueError as exc:
+        raise ValueError(f"{label}: érvényes IPv4 érték szükséges.") from exc
+    if parsed.version != 4:
+        raise ValueError(f"{label}: csak IPv4 használható.")
+    return value
+
+
+def _port(value: str, label: str) -> str:
+    if not value.isdigit() or not 1 <= int(value) <= 65535:
+        raise ValueError(f"{label}: 1 és 65535 közötti port szükséges.")
+    return value
+
+
+def build_commands(kind: object, values: object) -> tuple[str, list[list[str]]]:
+    """Build only supported config commands; client-provided command text is never accepted."""
+    if not isinstance(values, dict):
+        raise ValueError("Hiányzó konfigurációs mezők.")
+    machine = _require_machine(values.get("device"))
+    iface_pattern = re.compile(r"^[A-Za-z0-9_.:-]{1,15}$")
+    iface = lambda key="interface", required=True: _value(values, key, "Interfész", iface_pattern, required)
+    commands: list[list[str]]
+    if kind == "ipv4":
+        interface = iface()
+        mode = values.get("mode")
+        if mode == "dhcp":
+            commands = [["udhcpc", "-i", interface]]
+        elif mode == "static":
+            address = _ipv4(_value(values, "address", "IPv4 cím/prefix"), "IPv4 cím/prefix", True)
+            if "/" not in address:
+                raise ValueError("IPv4 cím/prefix formátum szükséges.")
+            commands = [["ip", "link", "set", "dev", interface, "up"], ["ip", "addr", "add", address, "dev", interface]]
+        else:
+            raise ValueError("Ismeretlen címzési mód.")
+    elif kind == "route":
+        destination = _ipv4(_value(values, "destination", "Célhálózat"), "Célhálózat", True)
+        if "/" not in destination:
+            raise ValueError("A célhálózat CIDR formátumú legyen.")
+        gateway = _ipv4(_value(values, "gateway", "Gateway"), "Gateway")
+        command = ["ip", "route", "add", destination, "via", gateway]
+        interface = iface(required=False)
+        if interface:
+            command.extend(["dev", interface])
+        commands = [command]
+    elif kind == "firewall":
+        chain = values.get("chain")
+        action = values.get("action")
+        protocol = values.get("protocol", "")
+        if chain not in {"INPUT", "OUTPUT", "FORWARD"} or action not in {"ACCEPT", "DROP", "REJECT"} or protocol not in {"", "tcp", "udp", "icmp"}:
+            raise ValueError("Érvénytelen tűzfal-beállítás.")
+        command = ["iptables", "-A", chain]
+        source = _value(values, "source", "Forrás CIDR", required=False)
+        if source:
+            source = _ipv4(source, "Forrás CIDR", True)
+            if "/" not in source:
+                raise ValueError("A forrás CIDR formátumú legyen.")
+            command.extend(["-s", source])
+        port = _value(values, "port", "Port", required=False)
+        if port:
+            if protocol not in {"tcp", "udp"}:
+                raise ValueError("Portszabályhoz TCP vagy UDP protokoll szükséges.")
+            command.extend(["-p", protocol, "--dport", _port(port, "Célport")])
+        elif protocol:
+            command.extend(["-p", protocol])
+        command.extend(["-j", action])
+        commands = [command]
+    elif kind == "nat":
+        interface = iface()
+        source = _value(values, "source", "Belső hálózat", required=False)
+        command = ["iptables", "-t", "nat", "-A", "POSTROUTING"]
+        if source:
+            source = _ipv4(source, "Belső hálózat", True)
+            if "/" not in source:
+                raise ValueError("A belső hálózat CIDR formátumú legyen.")
+            command.extend(["-s", source])
+        command.extend(["-o", interface, "-j", "MASQUERADE"])
+        commands = [["sysctl", "-w", "net.ipv4.ip_forward=1"], command]
+    elif kind == "forward":
+        protocol = values.get("protocol")
+        if protocol not in {"tcp", "udp"}:
+            raise ValueError("Port forwardhoz TCP vagy UDP protokoll szükséges.")
+        external = _port(_value(values, "externalPort", "Külső port"), "Külső port")
+        target = _value(values, "target", "Cél IPv4:port")
+        target_parts = target.split(":")
+        if len(target_parts) != 2:
+            raise ValueError("A cél IPv4:port formátumú legyen.")
+        address = _ipv4(target_parts[0], "Belső cím")
+        target_port = _port(target_parts[1], "Belső port")
+        interface = iface(required=False)
+        prerouting = ["iptables", "-t", "nat", "-A", "PREROUTING"]
+        if interface:
+            prerouting.extend(["-i", interface])
+        prerouting.extend(["-p", protocol, "--dport", external, "-j", "DNAT", "--to-destination", f"{address}:{target_port}"])
+        forward = ["iptables", "-A", "FORWARD", "-p", protocol, "-d", address, "--dport", target_port, "-j", "ACCEPT"]
+        commands = [["sysctl", "-w", "net.ipv4.ip_forward=1"], prerouting, forward]
+    elif kind == "stp":
+        bridge = _value(values, "bridge", "Bridge neve", iface_pattern)
+        interfaces_text = _value(values, "interfaces", "Interfészek")
+        interfaces = interfaces_text.split()
+        if len(interfaces) > 16 or any(not iface_pattern.fullmatch(item) for item in interfaces):
+            raise ValueError("Érvénytelen bridge interfészlista.")
+        commands = [["ip", "link", "add", "name", bridge, "type", "bridge", "stp_state", "1"]]
+        commands.extend([["ip", "link", "set", "dev", item, "master", bridge] for item in interfaces])
+        commands.append(["ip", "link", "set", "dev", bridge, "up"])
+    elif kind == "ospf":
+        process = _value(values, "process", "OSPF process", re.compile(r"^\d{1,5}$"))
+        network = _ipv4(_value(values, "network", "Hirdetett hálózat"), "Hirdetett hálózat", True)
+        if "/" not in network:
+            raise ValueError("Az OSPF hálózat CIDR formátumú legyen.")
+        area = _ipv4(_value(values, "area", "OSPF area"), "OSPF area")
+        router_id = _value(values, "routerId", "Router ID", required=False)
+        commands = [["vtysh", "-c", "configure terminal"]]
+        if router_id:
+            router_id = _ipv4(router_id, "Router ID")
+        commands.extend([
+            ["vtysh", "-c", "configure terminal", "-c", f"router ospf {process}"],
+            *([["vtysh", "-c", "configure terminal", "-c", f"router ospf {process}", "-c", f"ospf router-id {router_id}"]] if router_id else []),
+            ["vtysh", "-c", "configure terminal", "-c", f"router ospf {process}", "-c", f"network {network} area {area}"],
+            ["vtysh", "-c", "end"],
+            ["vtysh", "-c", "write memory"],
+        ])
+    elif kind == "dns":
+        interface = iface()
+        server = _ipv4(_value(values, "server", "DNS szerver"), "DNS szerver")
+        domain = _value(values, "search", "Keresési tartomány", re.compile(r"^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*$"), required=False)
+        commands = [["resolvectl", "dns", interface, server]]
+        if domain:
+            commands.append(["resolvectl", "domain", interface, domain])
+    else:
+        raise ValueError("Nem támogatott konfigurációtípus.")
+    return machine, commands
+
+
+def _append_command_log(machine: str, command: list[str]) -> None:
+    flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    with _LOG_LOCK:
+        fd = os.open(COMMAND_LOG, flags, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as log:
+            log.write(f"{machine} > {shlex.join(command)}\n")
+            log.flush()
+
+
+def execute_generated(kind: object, values: object) -> dict:
+    machine, commands = build_commands(kind, values)
+    kathara = shutil.which("kathara")
+    if not kathara:
+        raise RuntimeError("A Kathará CLI (kathara) nem található a PATH-ban.")
+    results = []
+    for command in commands:
+        argv = [kathara, "exec", "-d", str(LAB_DIR), machine, "--", *command]
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=False)
+        except subprocess.TimeoutExpired:
+            _append_command_log(machine, command)
+            results.append({"command": shlex.join(command), "ok": False, "error": "A parancs 30 másodperc után időtúllépéssel leállt."})
+            break
+        except OSError as exc:
+            raise RuntimeError(f"A Kathará exec nem indítható: {exc}") from exc
+        _append_command_log(machine, command)
+        results.append({
+            "command": shlex.join(command),
+            "ok": proc.returncode == 0,
+            "error": proc.stderr.strip()[:1000] if proc.returncode else "",
+        })
+        if proc.returncode:
+            break
+    return {"machine": machine, "results": results, "ok": all(item["ok"] for item in results)}
+
+
+def start_connect(machine: object) -> str:
+    machine = _require_machine(machine)
+    kathara = shutil.which("kathara")
+    if not kathara:
+        raise RuntimeError("A Kathará CLI (kathara) nem található a PATH-ban.")
+    with _PTY_LOCK:
+        if len(_PTY_SESSIONS) >= 8:
+            raise RuntimeError("Legfeljebb 8 interaktív shell futhat egyszerre.")
+        pid, fd = pty.fork()
+        if pid != 0:
+            os.set_blocking(fd, False)
+            session_id = secrets.token_urlsafe(24)
+            _PTY_SESSIONS[session_id] = {"pid": pid, "fd": fd, "lock": threading.Lock(), "created": time.monotonic()}
+            return session_id
+    if pid == 0:
+        try:
+            os.execv(kathara, [kathara, "connect", "-d", str(LAB_DIR), machine])
+        except OSError as exc:
+            os.write(2, f"A Kathará shell nem indítható: {exc}\r\n".encode("utf-8", errors="replace"))
+            os._exit(127)
+    raise RuntimeError("A Kathará shell nem indítható el.")
+
+
+def read_connect_output(session_id: str) -> tuple[str, bool]:
+    with _PTY_LOCK:
+        session = _PTY_SESSIONS.get(session_id)
+    if not session:
+        raise KeyError("A shell munkamenet nem található.")
+    chunks = []
+    with session["lock"]:
+        try:
+            ready, _, _ = select.select([session["fd"]], [], [], 0.15)
+            if ready:
+                while True:
+                    try:
+                        chunk = os.read(session["fd"], 65536)
+                    except BlockingIOError:
+                        break
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    if len(chunk) < 65536:
+                        break
+        except OSError as exc:
+            if exc.errno not in (errno.EIO, errno.EBADF):
+                raise
+        exited = False
+        try:
+            exited = os.waitpid(session["pid"], os.WNOHANG)[0] != 0
+        except ChildProcessError:
+            exited = True
+        if exited:
+            _PTY_SESSIONS.pop(session_id, None)
+            try:
+                os.close(session["fd"])
+            except OSError:
+                pass
+    return b"".join(chunks).decode("utf-8", errors="replace"), exited
+
+
+def write_connect_input(session_id: str, data: object) -> None:
+    if not isinstance(data, str) or len(data.encode("utf-8")) > 8192:
+        raise ValueError("A shell input legfeljebb 8 KB lehet.")
+    with _PTY_LOCK:
+        session = _PTY_SESSIONS.get(session_id)
+    if not session:
+        raise KeyError("A shell munkamenet nem található.")
+    with session["lock"]:
+        os.write(session["fd"], data.encode("utf-8"))
+
+
+def stop_connect(session_id: str) -> bool:
+    with _PTY_LOCK:
+        session = _PTY_SESSIONS.pop(session_id, None)
+    if not session:
+        return False
+    try:
+        os.killpg(session["pid"], signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        os.close(session["fd"])
+    except OSError:
+        pass
+    return True
+
+
+def _stop_all_connect_shells() -> None:
+    with _PTY_LOCK:
+        session_ids = list(_PTY_SESSIONS)
+    for session_id in session_ids:
+        stop_connect(session_id)
+
+
+atexit.register(_stop_all_connect_shells)
 
 
 def _safe_lab_file(path: Path) -> bool:
@@ -33,6 +349,23 @@ def _safe_lab_file(path: Path) -> bool:
         return path.is_file() and path.stat().st_size <= 1_000_000
     except (OSError, ValueError):
         return False
+
+
+def start_lab() -> None:
+    if not _safe_lab_file(LAB_DIR / "lab.conf"):
+        print(f"Kathará laborindítás kihagyva: nem található lab.conf itt: {LAB_DIR}", flush=True)
+        return
+    kathara = shutil.which("kathara")
+    if not kathara:
+        raise RuntimeError("A Kathará CLI (kathara) nem található a PATH-ban; a labor nem indítható.")
+    argv = [kathara, "lstart", "-d", str(LAB_DIR)]
+    print(f"Kathará labor indítása: {LAB_DIR}", flush=True)
+    try:
+        result = subprocess.run(argv, check=False)
+    except OSError as exc:
+        raise RuntimeError(f"A Kathará labor nem indítható: {exc}") from exc
+    if result.returncode:
+        raise RuntimeError(f"A kathara lstart sikertelen (kilépési kód: {result.returncode}).")
 
 
 def _read_machine_ips(machine: str) -> dict[str, str]:
@@ -91,7 +424,7 @@ def _container_status(machine_names: set[str], lab_name: str) -> dict[str, str]:
 
 
 def read_lab_state() -> dict:
-    """Parse lab.conf and discover matching read-only container status."""
+    """Parse lab.conf and discover matching container statuses."""
     conf = LAB_DIR / "lab.conf"
     if not _safe_lab_file(conf):
         return {
@@ -169,6 +502,37 @@ def read_lab_state() -> dict:
 class Handler(BaseHTTPRequestHandler):
     server_version = "KatharaViz/1.0"
 
+    def _send_json(self, status: int, payload: dict) -> None:
+        content = json.dumps(payload, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
+    def _read_json(self) -> dict:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError as exc:
+            raise ValueError("Érvénytelen kérésméret.") from exc
+        if length < 1 or length > 32768:
+            raise ValueError("A kérés legfeljebb 32 KB lehet.")
+        try:
+            payload = json.loads(self.rfile.read(length))
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise ValueError("Érvénytelen JSON kérés.") from exc
+        if not isinstance(payload, dict):
+            raise ValueError("Az API kérés objektum legyen.")
+        return payload
+
+    def _local_request(self) -> bool:
+        host = self.headers.get("Host", "").split(":", 1)[0].strip("[]").lower()
+        if host not in {"127.0.0.1", "localhost", "::1"}:
+            return False
+        origin = self.headers.get("Origin")
+        return not origin or urlparse(origin).netloc.lower() == self.headers.get("Host", "").lower()
+
     def do_GET(self) -> None:
         path = urlparse(self.path).path
         if path == "/api/state":
@@ -179,6 +543,27 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
+            return
+        match = re.fullmatch(r"/api/connect/([A-Za-z0-9_-]+)/output", path)
+        if match:
+            try:
+                output, exited = read_connect_output(match.group(1))
+                self._send_json(200, {"output": output, "exited": exited})
+            except KeyError as exc:
+                self._send_json(404, {"error": str(exc)})
+            return
+        if path == "/commands.log":
+            if COMMAND_LOG.is_symlink() or not COMMAND_LOG.is_file():
+                self.send_error(404)
+                return
+            content = COMMAND_LOG.read_bytes()[-1_000_000:]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
             return
         if path in ("/", "/index.html"):
             target = ROOT / "index.html"
@@ -202,11 +587,49 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(content)
 
+    def do_POST(self) -> None:
+        if not self._local_request():
+            self._send_json(403, {"error": "Csak helyi, saját eredetű kérés engedélyezett."})
+            return
+        path = urlparse(self.path).path
+        try:
+            payload = self._read_json()
+            if path == "/api/execute":
+                result = execute_generated(payload.get("kind"), payload.get("values"))
+                self._send_json(200 if result["ok"] else 422, result)
+                return
+            if path == "/api/connect":
+                session_id = start_connect(payload.get("device"))
+                self._send_json(201, {"sessionId": session_id})
+                return
+            match = re.fullmatch(r"/api/connect/([A-Za-z0-9_-]+)/(input|close)", path)
+            if match and match.group(2) == "input":
+                write_connect_input(match.group(1), payload.get("data"))
+                self._send_json(200, {"ok": True})
+                return
+            if match and match.group(2) == "close":
+                stop_connect(match.group(1))
+                self._send_json(200, {"ok": True})
+                return
+            self._send_json(404, {"error": "Ismeretlen API útvonal."})
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+        except KeyError as exc:
+            self._send_json(404, {"error": str(exc)})
+        except RuntimeError as exc:
+            self._send_json(503, {"error": str(exc)})
+        except OSError as exc:
+            self._send_json(500, {"error": f"A művelet nem hajtható végre: {exc}"})
+
     def log_message(self, fmt: str, *args) -> None:
         print(f"[http] {self.address_string()} - {fmt % args}")
 
 
 if __name__ == "__main__":
-    print(f"Kathará Topológia — csak olvasás: http://{HOST}:{PORT}")
+    try:
+        start_lab()
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from exc
+    print(f"Kathará Topológia: http://{HOST}:{PORT}")
     print(f"Labor könyvtár: {LAB_DIR}")
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()

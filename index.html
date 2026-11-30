@@ -13,7 +13,7 @@
       <span class="brand-mark">K</span><span>KATHARÁ<span class="brand-light"> / TOPOLOGY</span></span>
     </a>
     <div class="top-actions">
-      <span class="readonly"><i></i> Csak olvasási mód</span>
+      <span class="readonly"><i></i> Helyi Kathará labor</span>
     </div>
   </header>
 
@@ -42,6 +42,19 @@
             <p>A kiválasztott mappában nem található gép a lab.conf fájlban.</p>
           </div>
         </div>
+        <div class="topology-controls">
+          <button id="connect-button" class="connect-button" type="button">Connect</button>
+          <span id="connect-picker-status" class="connect-picker-status" role="status" hidden></span>
+        </div>
+        <section id="terminal-panel" class="terminal-panel" aria-label="Kathará shell" hidden>
+          <div class="terminal-heading"><div><strong id="terminal-title">Kathará shell</strong><span id="terminal-status">Kapcsolódás…</span></div><button id="close-terminal" type="button" class="copy-button">Shell bezárása</button></div>
+          <pre id="terminal-output" class="terminal-output" aria-live="polite"></pre>
+          <form id="terminal-form" class="terminal-form">
+            <label for="terminal-input">Shell input</label>
+            <input id="terminal-input" type="text" autocomplete="off" spellcheck="false" placeholder="Parancs beírása…">
+            <button type="submit" class="generate-button">Küldés</button>
+          </form>
+        </section>
         <div id="reachability" class="reachability" aria-live="polite" hidden></div>
         <div class="topology-footer"><span><i class="dot dot-running"></i> Fut</span><span><i class="dot dot-stopped"></i> Leállítva</span><span><i class="dot dot-unknown"></i> Ismeretlen állapot</span></div>
       </section>
@@ -49,8 +62,8 @@
 
     <section class="panel config-panel">
       <div class="panel-heading config-heading">
-        <div><p class="eyebrow">KONFIGURÁCIÓ SEGÉD</p><h2>Parancsgenerátor</h2><p class="panel-description">Parancsok összeállítása és másolása. A program nem hajtja végre őket.</p></div>
-        <span class="safe-label">● NEM FUTTAT PARANCSOT</span>
+        <div><p class="eyebrow">KONFIGURÁCIÓ SEGÉD</p><h2>Parancsvégrehajtó</h2><p class="panel-description">Ellenőrzött konfigurációs parancsok futtatása a kiválasztott labor gépén.</p></div>
+        <span class="safe-label">● CSAK LABOR GÉPEN</span>
       </div>
       <div class="config-layout">
         <nav class="config-nav" id="config-nav" aria-label="Konfiguráció típusa">
@@ -65,15 +78,13 @@
         </nav>
         <div class="config-content">
           <form id="config-form" autocomplete="off"></form>
-          <div class="command-output">
-            <div class="output-heading"><span>GENERÁLT PARANCSOK</span><button id="copy-command" class="copy-button" type="button">⧉ <span>Másolás</span></button></div>
-            <pre id="command-result" aria-live="polite"></pre>
-            <p class="output-help">Ellenőrizd a célgépet és a szintaxist, majd futtasd kézzel a Kathará termináljában.</p>
+          <div id="execution-result" class="execution-result" role="status" aria-live="polite" hidden>
+            <strong id="execution-message"></strong><a href="/commands.log" target="_blank" rel="noopener">Parancsnapló megnyitása</a>
           </div>
         </div>
       </div>
     </section>
-    <footer>Helyi Kathará segédprogram <span>·</span> A laborfájlok és konténerek módosítása nem történik meg.</footer>
+    <footer>Helyi Kathará segédprogram <span>·</span> A parancsok csak a kiválasztott labor gépén futnak.</footer>
   </main>
   <script src="/app.js" defer></script>
 </body>
