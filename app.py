@@ -8,7 +8,7 @@ import atexit
 import ipaddress
 import json
 import os
-import pty
+import queue
 import re
 import secrets
 import select
@@ -22,7 +22,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
+if os.name != "nt":
+    import pty
+
 ROOT = Path(__file__).resolve().parent
+_IS_WINDOWS = os.name == "nt"
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8000"))
 LAB_DIR = Path(os.environ.get("KATHARA_LAB_DIR", ROOT)).expanduser().resolve()
@@ -230,7 +234,7 @@ def execute_generated(kind: object, values: object) -> dict:
     for command in commands:
         argv = [kathara, "exec", "-d", str(LAB_DIR), machine, "--", *command]
         try:
-            proc = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=False)
+            proc = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=30, check=False)
         except subprocess.TimeoutExpired:
             _append_command_log(machine, command)
             results.append({"command": shlex.join(command), "ok": False, "error": "A parancs 30 másodperc után időtúllépéssel leállt."})
@@ -254,7 +258,14 @@ def _run_kathara_exec(machine: str, command: list[str], timeout: int = 15) -> su
         raise RuntimeError("A Kathará CLI (kathara) nem található a PATH-ban.")
     argv = [kathara, "exec", "-d", str(LAB_DIR), machine, "--", *command]
     try:
-        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+        return subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"A Kathará parancs időtúllépés miatt leállt: {shlex.join(command)}") from exc
     except OSError as exc:
@@ -301,11 +312,64 @@ def test_ping(source: object, target: object) -> dict:
     }
 
 
+def _read_windows_connect_output(process: object, output: queue.Queue, reader_done: threading.Event) -> None:
+    try:
+        while True:
+            chunk = process.read(65536)
+            if chunk:
+                output.put(chunk)
+            else:
+                time.sleep(0.01)
+    except EOFError:
+        pass
+    except (OSError, UnicodeError) as exc:
+        output.put(exc)
+    finally:
+        reader_done.set()
+        output.put(None)
+
+
+def _start_windows_connect(kathara: str, machine: str) -> str:
+    try:
+        from winpty import PtyProcess
+    except ImportError as exc:
+        raise RuntimeError("Windows alatt a Connect funkcióhoz telepítsd: py -m pip install -r requirements.txt") from exc
+    with _PTY_LOCK:
+        if len(_PTY_SESSIONS) >= 8:
+            raise RuntimeError("Legfeljebb 8 interaktív shell futhat egyszerre.")
+        try:
+            process = PtyProcess.spawn(
+                [kathara, "connect", "-d", str(LAB_DIR), machine],
+                cwd=str(LAB_DIR),
+            )
+        except OSError as exc:
+            raise RuntimeError(f"A Kathará shell nem indítható: {exc}") from exc
+        output: queue.Queue = queue.Queue(maxsize=64)
+        reader_done = threading.Event()
+        session_id = secrets.token_urlsafe(24)
+        _PTY_SESSIONS[session_id] = {
+            "process": process,
+            "output": output,
+            "reader_done": reader_done,
+            "lock": threading.Lock(),
+            "created": time.monotonic(),
+        }
+    threading.Thread(
+        target=_read_windows_connect_output,
+        args=(process, output, reader_done),
+        name=f"kathara-connect-{session_id}",
+        daemon=True,
+    ).start()
+    return session_id
+
+
 def start_connect(machine: object) -> str:
     machine = _require_machine(machine)
     kathara = shutil.which("kathara")
     if not kathara:
         raise RuntimeError("A Kathará CLI (kathara) nem található a PATH-ban.")
+    if _IS_WINDOWS:
+        return _start_windows_connect(kathara, machine)
     with _PTY_LOCK:
         if len(_PTY_SESSIONS) >= 8:
             raise RuntimeError("Legfeljebb 8 interaktív shell futhat egyszerre.")
@@ -329,6 +393,35 @@ def read_connect_output(session_id: str) -> tuple[str, bool]:
         session = _PTY_SESSIONS.get(session_id)
     if not session:
         raise KeyError("A shell munkamenet nem található.")
+    if _IS_WINDOWS:
+        chunks = []
+        with session["lock"]:
+            try:
+                item = session["output"].get(timeout=0.15)
+            except queue.Empty:
+                item = None
+            if isinstance(item, (OSError, UnicodeError)):
+                raise RuntimeError(f"A Kathará shell kimenete nem olvasható: {item}") from item
+            if isinstance(item, str):
+                chunks.append(item)
+            while True:
+                try:
+                    item = session["output"].get_nowait()
+                except queue.Empty:
+                    break
+                if isinstance(item, (OSError, UnicodeError)):
+                    raise RuntimeError(f"A Kathará shell kimenete nem olvasható: {item}") from item
+                if isinstance(item, str):
+                    chunks.append(item)
+            exited = not session["process"].isalive() and session["reader_done"].is_set()
+            if exited:
+                with _PTY_LOCK:
+                    _PTY_SESSIONS.pop(session_id, None)
+                try:
+                    session["process"].close()
+                except OSError as exc:
+                    raise RuntimeError(f"A Kathará shell nem zárható le: {exc}") from exc
+        return "".join(chunks), exited
     chunks = []
     with session["lock"]:
         try:
@@ -369,7 +462,13 @@ def write_connect_input(session_id: str, data: object) -> None:
     if not session:
         raise KeyError("A shell munkamenet nem található.")
     with session["lock"]:
-        os.write(session["fd"], data.encode("utf-8"))
+        if _IS_WINDOWS:
+            try:
+                session["process"].write(data)
+            except OSError as exc:
+                raise RuntimeError(f"A Kathará shell inputja nem írható: {exc}") from exc
+        else:
+            os.write(session["fd"], data.encode("utf-8"))
 
 
 def stop_connect(session_id: str) -> bool:
@@ -377,6 +476,12 @@ def stop_connect(session_id: str) -> bool:
         session = _PTY_SESSIONS.pop(session_id, None)
     if not session:
         return False
+    if _IS_WINDOWS:
+        try:
+            session["process"].close(force=True)
+        except OSError as exc:
+            raise RuntimeError(f"A Kathará shell nem állítható le: {exc}") from exc
+        return True
     try:
         os.killpg(session["pid"], signal.SIGTERM)
     except ProcessLookupError:
@@ -436,6 +541,7 @@ def wipe_kathara() -> None:
                 [kathara, "wipe", "--force"],
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=120,
                 check=False,
             )
@@ -479,8 +585,24 @@ def _schedule_server_shutdown(server: ThreadingHTTPServer) -> None:
     threading.Thread(target=shutdown, name="server-shutdown", daemon=True).start()
 
 
-def _read_machine_ips(machine: str) -> dict[str, str]:
+def _read_machine_ips(machine: str, live: bool = False) -> dict[str, str]:
     result: dict[str, str] = {}
+    if live:
+        try:
+            proc = _run_kathara_exec(machine, ["ip", "-o", "-4", "addr", "show", "scope", "global"], timeout=8)
+        except RuntimeError:
+            proc = None
+        if proc and proc.returncode == 0:
+            for line in (proc.stdout or "").splitlines():
+                fields = line.split()
+                try:
+                    interface = fields[1].split("@", 1)[0]
+                    address = fields[fields.index("inet") + 1]
+                    ipaddress.IPv4Interface(address)
+                except (IndexError, ValueError):
+                    continue
+                result[interface] = address
+            return result
     candidates = [LAB_DIR / f"{machine}.startup", LAB_DIR / machine / "startup"]
     for path in candidates:
         if not _safe_lab_file(path):
@@ -501,6 +623,22 @@ def _read_machine_ips(machine: str) -> dict[str, str]:
     return result
 
 
+def _decode_cli_output(output: bytes | str | None) -> str:
+    if isinstance(output, str):
+        return output
+    if not output:
+        return ""
+    try:
+        return output.decode("utf-8")
+    except UnicodeDecodeError:
+        if os.name == "nt":
+            import ctypes
+
+            code_page = ctypes.windll.kernel32.GetACP()
+            return output.decode(f"cp{code_page}", errors="replace")
+        return output.decode("utf-8", errors="replace")
+
+
 def _container_status(machine_names: set[str]) -> dict[str, str]:
     """Read this lab's device statuses through Kathará's configured container backend."""
     kathara = shutil.which("kathara")
@@ -510,7 +648,6 @@ def _container_status(machine_names: set[str]) -> dict[str, str]:
         proc = subprocess.run(
             [kathara, "linfo", "-d", str(LAB_DIR)],
             capture_output=True,
-            text=True,
             timeout=8,
             check=False,
         )
@@ -521,19 +658,34 @@ def _container_status(machine_names: set[str]) -> dict[str, str]:
     statuses: dict[str, str] = {}
     device_column = None
     status_column = None
-    for line in proc.stdout.splitlines():
-        if "║" not in line and "│" not in line:
+    for line in _decode_cli_output(proc.stdout).splitlines():
+        if not any(separator in line for separator in ("║", "│", "|")):
             continue
-        cells = [cell.strip() for cell in re.split(r"[║│]", line.strip(" ║│"))]
+        cells = [cell.strip(" +-") for cell in re.split(r"[║│|]", line)]
         normalized = [re.sub(r"\s+", " ", cell).upper() for cell in cells]
-        if "DEVICE NAME" in normalized and "STATUS" in normalized:
-            device_column = normalized.index("DEVICE NAME")
-            status_column = normalized.index("STATUS")
+        name_column = next((i for i, cell in enumerate(normalized) if cell in {"DEVICE NAME", "NAME"}), None)
+        current_status_column = next(
+            (i for i, cell in enumerate(normalized) if cell.startswith("STATUS") or cell.startswith("STA")),
+            None,
+        )
+        if name_column is not None and current_status_column is not None:
+            device_column = name_column
+            status_column = current_status_column
             continue
         if device_column is None or status_column is None or max(device_column, status_column) >= len(cells):
             continue
         machine = cells[device_column]
         status = cells[status_column].lower()
+        if status.startswith("run"):
+            status = "running"
+        elif status.startswith("exi"):
+            status = "exited"
+        elif status.startswith("dea"):
+            status = "dead"
+        elif status.startswith("pau"):
+            status = "paused"
+        elif status.startswith("res"):
+            status = "restarting"
         if machine in machine_names and status:
             statuses[machine] = status
     return statuses
@@ -594,15 +746,15 @@ def read_lab_state() -> dict:
             links.setdefault(attr_match.group(1), {"name": attr_match.group(1), "endpoints": []})
 
     machine_names = set(nodes)
+    statuses = _container_status(machine_names)
     for node in nodes.values():
-        node["ips"] = _read_machine_ips(node["name"])
+        node["ips"] = _read_machine_ips(node["name"], live=statuses.get(node["name"]) == "running")
         node["interfaces"] = sorted({
             endpoint["interface"]
             for link in links.values()
             for endpoint in link["endpoints"]
             if endpoint["node"] == node["name"]
         })
-    statuses = _container_status(machine_names)
     for name, node in nodes.items():
         node["status"] = statuses.get(name, "unknown")
     return {
@@ -673,6 +825,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, {"output": output, "exited": exited})
             except KeyError as exc:
                 self._send_json(404, {"error": str(exc)})
+            except RuntimeError as exc:
+                self._send_json(503, {"error": str(exc)})
             return
         if path == "/commands.log":
             if COMMAND_LOG.is_symlink() or not COMMAND_LOG.is_file():
@@ -772,5 +926,7 @@ if __name__ == "__main__":
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     try:
         server.serve_forever()
+    except KeyboardInterrupt:
+        print("Leállítás kérése Ctrl+C-vel.", flush=True)
     finally:
         server.server_close()

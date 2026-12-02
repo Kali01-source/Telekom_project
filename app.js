@@ -16,7 +16,7 @@ const forms = {
     fields: [
       { key: "device", label: "Célgép", type: "node", value: "r1" },
       { key: "interface", label: "Interfész", placeholder: "eth0", value: "eth0" },
-      { key: "mode", label: "Címzés módja", type: "select", options: [["static", "Statikus"], ["dhcp", "DHCP"]] },
+      { key: "mode", label: "Címzés módja", type: "select", options: [["static", "Statikus"], ["dhcp", "DHCP kliens"]] },
       { key: "address", label: "IPv4 cím / prefix", placeholder: "192.168.10.1/24", value: "192.168.10.1/24", help: "CIDR prefix: például /24 (255.255.255.0)." },
     ],
   },
@@ -356,6 +356,7 @@ $("#config-form").addEventListener("submit", (event) => {
     resultMessage.textContent = failed.length
       ? `${result.machine}: ${result.results.length} parancsból ${failed.length} hibával zárult: ${failed[0].error || failed[0].command}`
       : `${result.results.length} parancs sikeresen lefutott a(z) ${result.machine} gépen. Napló: commands.log`;
+    await refreshState();
   }).catch((error) => {
     validation.textContent = error.message;
     resultPanel.hidden = true;
