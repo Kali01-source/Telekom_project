@@ -6,43 +6,60 @@ let pickingConnect = false;
 let pingPickStep = null;
 let pingSource = null;
 let pingResult = null;
-let extraTopologyHeight = 0;
+let topologyCanvasHeight = 0;
 let connectSessionId = null;
+let checkSessionId = null;
 let terminalPollTimer = null;
+let checkPollTimer = null;
+let checkPollPending = false;
 let terminalRawOutput = "";
+let checkRawOutput = "";
+const staticIpOffsets = new Map();
+const staticIpInterfaces = new Map();
+const staticIpSelectedDevices = new Set();
+let staticIpPicking = false;
 
 const forms = {
   ipv4: {
     fields: [
       { key: "device", label: "Célgép", type: "node", value: "r1" },
       { key: "interface", label: "Interfész", placeholder: "eth0", value: "eth0" },
-      { key: "mode", label: "Címzés módja", type: "select", options: [["static", "Statikus"], ["dhcp", "DHCP kliens"]] },
       { key: "address", label: "IPv4 cím / prefix", placeholder: "192.168.10.1/24", value: "192.168.10.1/24", help: "CIDR prefix: például /24 (255.255.255.0)." },
     ],
   },
   route: { fields: [
     { key: "device", label: "Célgép", type: "node", value: "r1" },
-    { key: "destination", label: "Célhálózat", placeholder: "10.10.0.0/16", value: "10.10.0.0/16" },
+    { key: "destination", label: "Célhálózat vagy default", placeholder: "default vagy 10.10.0.0/16", value: "10.10.0.0/16", help: "Alapértelmezett útvonalhoz add meg: default." },
     { key: "gateway", label: "Következő ugrás", placeholder: "192.168.1.1", value: "192.168.1.1" },
     { key: "interface", label: "Interfész (opcionális)", placeholder: "eth0", value: "" },
   ] },
+  autoRoute: {
+    description: "Az rN nevű routerek beállított IPv4 interfészeiből felméri a hálózatokat, majd minden távoli hálózathoz a legrövidebb routerútvonalat állítja be.",
+    fields: [],
+  },
   firewall: { fields: [
     { key: "device", label: "Célgép", type: "node", value: "r1" },
     { key: "chain", label: "Lánc", type: "select", options: [["INPUT", "INPUT"], ["OUTPUT", "OUTPUT"], ["FORWARD", "FORWARD"]] },
     { key: "action", label: "Művelet", type: "select", options: [["ACCEPT", "Engedélyezés"], ["DROP", "Eldobás"], ["REJECT", "Elutasítás"]] },
     { key: "protocol", label: "Protokoll", type: "select", options: [["", "Bármely"], ["tcp", "TCP"], ["udp", "UDP"], ["icmp", "ICMP"]] },
+    { key: "icmpType", label: "ICMP típus", type: "select", options: [["", "Bármely"], ["echo-reply", "echo-reply"]], icmpOnly: true },
     { key: "port", label: "Célport (opcionális)", placeholder: "22", value: "" },
-    { key: "source", label: "Forrás (opcionális)", placeholder: "192.168.1.0/24", value: "" },
+    { key: "source", label: "Forrás IPv4/CIDR (opcionális)", placeholder: "95.140.44.2 vagy 192.168.1.0/24", value: "" },
   ] },
-  nat: { fields: [
+  nat: {
+    description: 'Ha a konténer nem engedi az ip_forward futás közbeni módosítását, a lab.conf-ban állítsd be: rN[sysctl]="net.ipv4.ip_forward=1", majd indítsd újra a labort.',
+    fields: [
     { key: "device", label: "Célgép", type: "node", value: "r1" },
     { key: "interface", label: "Kimenő interfész", placeholder: "eth0", value: "eth0" },
     { key: "source", label: "Belső hálózat (opcionális)", placeholder: "192.168.1.0/24", value: "" },
   ] },
-  forward: { fields: [
+  forward: {
+    description: 'Ha a konténer nem engedi az ip_forward futás közbeni módosítását, a lab.conf-ban állítsd be: rN[sysctl]="net.ipv4.ip_forward=1", majd indítsd újra a labort.',
+    fields: [
     { key: "device", label: "Célgép", type: "node", value: "r1" },
     { key: "protocol", label: "Protokoll", type: "select", options: [["tcp", "TCP"], ["udp", "UDP"]] },
-    { key: "externalPort", label: "Külső port", placeholder: "8080", value: "8080" },
+    { key: "externalAddress", label: "Külső IPv4 cím", placeholder: "218.112.156.2", value: "218.112.156.2" },
+    { key: "externalPort", label: "Külső port", placeholder: "80", value: "80" },
     { key: "target", label: "Belső cím:port", placeholder: "192.168.1.10:80", value: "192.168.1.10:80" },
     { key: "interface", label: "WAN interfész (opcionális)", placeholder: "eth0", value: "" },
   ] },
@@ -69,16 +86,22 @@ const forms = {
     { key: "interfaces", label: "Kiszolgáló interfészek", placeholder: "eth1 eth2", value: "eth1 eth2", help: "Az interfészekről érkező klienseknek oszt IP-címet." },
     { key: "validLifetime", label: "Alapértelmezett bérleti idő (mp)", type: "number", value: "600" },
     { key: "maxValidLifetime", label: "Maximális bérleti idő (mp)", type: "number", value: "7200" },
-    { key: "subnet1", label: "1. alhálózat", placeholder: "172.16.0.0/24", value: "172.16.0.0/24" },
-    { key: "poolStart1", label: "1. pool kezdete", placeholder: "172.16.0.2", value: "172.16.0.2" },
-    { key: "poolEnd1", label: "1. pool vége", placeholder: "172.16.0.200", value: "172.16.0.200" },
-    { key: "router1", label: "1. router IPv4 címe", placeholder: "172.16.0.1", value: "172.16.0.1" },
-    { key: "dns1", label: "1. DNS szerverek (vesszővel)", placeholder: "80.244.99.200", value: "80.244.99.200" },
-    { key: "subnet2", label: "2. alhálózat", placeholder: "172.16.1.0/24", value: "172.16.1.0/24" },
-    { key: "poolStart2", label: "2. pool kezdete", placeholder: "172.16.1.2", value: "172.16.1.2" },
-    { key: "poolEnd2", label: "2. pool vége", placeholder: "172.16.1.200", value: "172.16.1.200" },
-    { key: "router2", label: "2. router IPv4 címe", placeholder: "172.16.1.1", value: "172.16.1.1" },
-    { key: "dns2", label: "2. DNS szerverek (vesszővel)", placeholder: "80.244.99.200", value: "80.244.99.200" },
+    { key: "subnetCount", label: "Alhálózatok száma (1–3)", type: "number", min: "1", max: "3", value: "2", help: "Válaszd ki, hány alhálózatot szolgáljon ki a Kea." },
+    { key: "subnet1", label: "1. alhálózat", placeholder: "172.16.0.0/24", value: "172.16.0.0/24", subnet: 1 },
+    { key: "poolStart1", label: "1. pool kezdete", placeholder: "172.16.0.2", value: "172.16.0.2", subnet: 1 },
+    { key: "poolEnd1", label: "1. pool vége", placeholder: "172.16.0.200", value: "172.16.0.200", subnet: 1 },
+    { key: "router1", label: "1. router IPv4 címe", placeholder: "172.16.0.1", value: "172.16.0.1", subnet: 1 },
+    { key: "dns1", label: "1. DNS szerverek (opcionális, vesszővel)", placeholder: "üresen hagyható", value: "", subnet: 1 },
+    { key: "subnet2", label: "2. alhálózat", placeholder: "172.16.1.0/24", value: "172.16.1.0/24", subnet: 2 },
+    { key: "poolStart2", label: "2. pool kezdete", placeholder: "172.16.1.2", value: "172.16.1.2", subnet: 2 },
+    { key: "poolEnd2", label: "2. pool vége", placeholder: "172.16.1.200", value: "172.16.1.200", subnet: 2 },
+    { key: "router2", label: "2. router IPv4 címe", placeholder: "172.16.1.1", value: "172.16.1.1", subnet: 2 },
+    { key: "dns2", label: "2. DNS szerverek (opcionális, vesszővel)", placeholder: "üresen hagyható", value: "", subnet: 2 },
+    { key: "subnet3", label: "3. alhálózat", placeholder: "172.16.2.0/24", value: "172.16.2.0/24", subnet: 3 },
+    { key: "poolStart3", label: "3. pool kezdete", placeholder: "172.16.2.2", value: "172.16.2.2", subnet: 3 },
+    { key: "poolEnd3", label: "3. pool vége", placeholder: "172.16.2.200", value: "172.16.2.200", subnet: 3 },
+    { key: "router3", label: "3. router IPv4 címe", placeholder: "172.16.2.1", value: "172.16.2.1", subnet: 3 },
+    { key: "dns3", label: "3. DNS szerverek (opcionális, vesszővel)", placeholder: "üresen hagyható", value: "", subnet: 3 },
   ] },
 };
 
@@ -144,29 +167,288 @@ function machineOptions(selected) {
   const nodes = state.nodes.length ? state.nodes : [{ name: "r1" }, { name: "pc1" }, { name: "sw1" }];
   return nodes.map((node) => `<option value="${esc(node.name)}" ${node.name === selected ? "selected" : ""}>${esc(node.name)}</option>`).join("");
 }
-function updateDeviceOptions() {
+function updateDeviceOptions(selectedDevices = null) {
   const select = document.querySelector('#config-form [name="device"]');
-  if (!select) return;
-  const previous = select.value;
-  select.innerHTML = machineOptions(previous);
-  if ([...select.options].some((option) => option.value === previous)) select.value = previous;
+  if (select) {
+    const previous = select.value;
+    select.innerHTML = machineOptions(previous);
+    if ([...select.options].some((option) => option.value === previous)) select.value = previous;
+  }
+  const multiSelect = $("#static-ip-devices");
+  if (multiSelect) {
+    const selected = selectedDevices
+      ? new Set(selectedDevices)
+      : new Set([...multiSelect.selectedOptions].map((option) => option.value));
+    multiSelect.innerHTML = state.nodes.map((node) =>
+      `<option value="${esc(node.name)}" ${selected.has(node.name) ? "selected" : ""}>${esc(node.name)}</option>`
+    ).join("");
+  }
 }
 function renderForm(type) {
+  if (staticIpPicking) cancelStaticIpPicker();
   pickingDevice = false;
   activeType = type;
   document.querySelectorAll(".config-tab").forEach((tab) => tab.classList.toggle("active", tab.dataset.type === type));
   const config = forms[type];
-  $("#config-form").innerHTML = `<div class="fields">${config.fields.map((field) => {
+  const description = config.description ? `<p class="panel-description">${esc(config.description)}</p>` : "";
+  $("#config-form").innerHTML = `${description}<div class="fields">${config.fields.map((field) => {
     const cls = field.help ? "field full" : "field";
     let input;
     if (field.type === "select") input = `<select id="f-${field.key}" name="${field.key}">${field.options.map(([value, label]) => `<option value="${esc(value)}">${esc(label)}</option>`).join("")}</select>`;
     else if (field.type === "node") input = `<div class="device-field-control"><select id="f-${field.key}" name="${field.key}">${machineOptions(field.value)}</select><button class="pick-device-button" type="button" data-pick-device="${field.key}">Kijelölés az ábrán</button></div>`;
-    else input = `<input id="f-${field.key}" name="${field.key}" type="${field.type === "number" ? "number" : "text"}" ${field.type === "number" ? 'min="1" max="4294967295"' : ""} placeholder="${esc(field.placeholder || "")}" value="${esc(field.value || "")}" spellcheck="false">`;
-    return `<div class="${cls}"><label for="f-${field.key}">${esc(field.label)}</label>${input}${field.help ? `<small>${esc(field.help)}</small>` : ""}</div>`;
-  }).join("")}</div><p id="device-picker-status" class="device-picker-status" role="status" hidden></p><div class="generate-row"><button type="submit" class="generate-button">Execute</button><span class="validation" id="validation" role="alert"></span></div>`;
+    else input = `<input id="f-${field.key}" name="${field.key}" type="${field.type === "number" ? "number" : "text"}" ${field.type === "number" ? `min="${esc(field.min || "1")}" max="${esc(field.max || "4294967295")}"` : ""} placeholder="${esc(field.placeholder || "")}" value="${esc(field.value || "")}" spellcheck="false">`;
+    const subnetClass = field.subnet ? " kea-subnet-field" : "";
+    const subnetData = field.subnet ? ` data-subnet="${field.subnet}"` : "";
+    const icmpClass = field.icmpOnly ? " firewall-icmp-field" : "";
+    const icmpData = field.icmpOnly ? " data-firewall-icmp" : "";
+    return `<div class="${cls}${subnetClass}${icmpClass}"${subnetData}${icmpData}><label for="f-${field.key}">${esc(field.label)}</label>${input}${field.help ? `<small>${esc(field.help)}</small>` : ""}</div>`;
+  }).join("")}</div><p id="device-picker-status" class="device-picker-status" role="status" hidden></p><div class="generate-row"><button type="button" class="copy-button static-ip-batch-button" data-static-ip-batch ${type !== "ipv4" ? "hidden" : ""}>Több eszköz statikus címzése</button><button type="submit" class="generate-button">${type === "autoRoute" ? "Útvonalak beállítása" : "Execute"}</button><span class="validation" id="validation" role="alert"></span></div>`;
+  updateFirewallFields();
+  updateKeaSubnetFields();
+  updateStaticIpBatchButton();
   setDevicePicker(false);
 }
+function updateFirewallFields() {
+  const field = document.querySelector("[data-firewall-icmp]");
+  if (!field) return;
+  const enabled = document.querySelector('#config-form [name="protocol"]')?.value === "icmp";
+  field.hidden = !enabled;
+  if (!enabled) field.querySelector("select").value = "";
+}
+function updateKeaSubnetFields() {
+  const countInput = document.querySelector('#config-form [name="subnetCount"]');
+  if (!countInput) return;
+  const count = Number(countInput.value);
+  document.querySelectorAll(".kea-subnet-field").forEach((field) => {
+    field.hidden = !Number.isInteger(count) || count < 1 || count > 3 || Number(field.dataset.subnet) > count;
+  });
+}
+$("#config-form").addEventListener("input", (event) => {
+  if (event.target.name === "subnetCount") updateKeaSubnetFields();
+});
+$("#config-form").addEventListener("change", (event) => {
+  if (event.target.name === "protocol") updateFirewallFields();
+});
+function updateStaticIpBatchButton() {
+  const button = document.querySelector("[data-static-ip-batch]");
+  if (!button) return;
+  button.hidden = activeType !== "ipv4";
+  button.classList.toggle("active", staticIpPicking);
+  button.setAttribute("aria-pressed", String(staticIpPicking));
+  button.textContent = staticIpPicking
+    ? staticIpSelectedDevices.size
+      ? `Címek megadása (${staticIpSelectedDevices.size})`
+      : "Kijelölés mégse"
+    : "Több eszköz statikus címzése";
+}
+function updateStaticIpPickerView() {
+  const svg = $("#topology");
+  svg.classList.toggle("picking-static-ip", staticIpPicking);
+  svg.querySelectorAll(".topology-node").forEach((node) => {
+    node.classList.toggle("static-ip-selected", staticIpSelectedDevices.has(node.dataset.node));
+    node.classList.toggle("pick-target", staticIpPicking);
+  });
+  const status = $("#connect-picker-status");
+  status.hidden = !staticIpPicking;
+  status.textContent = staticIpPicking
+    ? "Kattints a statikusan címzendő eszközökre. Ezután válaszd a „Címek megadása” gombot."
+    : "";
+  updateStaticIpBatchButton();
+}
+function cancelStaticIpPicker() {
+  staticIpPicking = false;
+  staticIpSelectedDevices.clear();
+  updateStaticIpPickerView();
+}
+function startStaticIpPicker() {
+  if (staticIpPicking) {
+    if (staticIpSelectedDevices.size) {
+      openStaticIpDialog([...staticIpSelectedDevices]);
+    } else {
+      cancelStaticIpPicker();
+    }
+    return;
+  }
+  if (pickingDevice) setDevicePicker(false);
+  if (pickingConnect) setConnectPicker(false);
+  if (pingPickStep) setPingPicker(false);
+  staticIpSelectedDevices.clear();
+  staticIpPicking = true;
+  updateStaticIpPickerView();
+}
+function parseStaticIpNetwork(value) {
+  const match = /^(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})$/.exec(value.trim());
+  if (!match) throw new Error("Hálózati cím/prefix formátum szükséges, például 172.23.200.0/24.");
+  const octets = match[1].split(".").map(Number);
+  const prefix = Number(match[2]);
+  if (octets.some((octet) => octet > 255) || prefix > 30) {
+    throw new Error("Érvényes IPv4 hálózat szükséges, legalább két használható címmel (/0–/30).");
+  }
+  const address = octets.reduce((value, octet) => value * 256 + octet, 0);
+  const size = 2 ** (32 - prefix);
+  const base = Math.floor(address / size) * size;
+  if (address !== base) throw new Error("A megadott cím a hálózat címe legyen, ne egy eszköz címe.");
+  return { base, prefix, maxHost: size - 2 };
+}
+function formatIPv4(address) {
+  return [24, 16, 8, 0].map((shift) => Math.floor(address / (2 ** shift)) % 256).join(".");
+}
+function updateStaticIpPreviews(network) {
+  document.querySelectorAll("[data-static-ip-offset]").forEach((input) => {
+    const preview = document.querySelector(`[data-static-ip-preview="${CSS.escape(input.dataset.device)}"]`);
+    const offset = Number(input.value);
+    preview.textContent = Number.isInteger(offset) && offset >= 1 && offset <= network.maxHost
+      ? `${formatIPv4(network.base + offset)}/${network.prefix}`
+      : "Érvénytelen hostrész";
+  });
+}
+function renderStaticIpAssignments() {
+  const deviceSelect = $("#static-ip-devices");
+  const addressList = $("#static-ip-addresses");
+  const error = $("#static-ip-error");
+  const previous = new Map(
+    [...addressList.querySelectorAll("[data-static-ip-offset]")]
+      .map((input) => [input.dataset.device, input.value]),
+  );
+  const selected = [...deviceSelect.selectedOptions].map((option) => option.value);
+  addressList.replaceChildren();
+  error.hidden = true;
+  error.textContent = "";
+  if (!selected.length) return;
+  let network;
+  try {
+    network = parseStaticIpNetwork($("#static-ip-network").value);
+    if (selected.length > network.maxHost) {
+      throw new Error(`Ebben a hálózatban legfeljebb ${network.maxHost} eszköz címezhető.`);
+    }
+  } catch (err) {
+    error.textContent = err.message;
+    error.hidden = false;
+    return;
+  }
+  const firstOffset = network.maxHost >= selected.length + 1 ? 2 : 1;
+  addressList.innerHTML = selected.map((device, index) => {
+    const defaultOffset = Math.min(firstOffset + index, network.maxHost);
+    const savedOffset = Number(previous.get(device) || staticIpOffsets.get(device) || defaultOffset);
+    const offset = Math.min(Math.max(savedOffset, 1), network.maxHost);
+    staticIpOffsets.set(device, offset);
+    const nodeInterfaces = state.nodes.find((node) => node.name === device)?.interfaces || [];
+    const savedInterface = staticIpInterfaces.get(device);
+    const interfaceName = nodeInterfaces.length
+      ? nodeInterfaces.includes(savedInterface)
+        ? savedInterface
+        : nodeInterfaces.length === 1
+          ? nodeInterfaces[0]
+          : ""
+      : savedInterface || "";
+    if (interfaceName) staticIpInterfaces.set(device, interfaceName);
+    const interfaceField = nodeInterfaces.length
+      ? `<select data-static-ip-interface data-device="${esc(device)}" required><option value="" disabled ${interfaceName ? "" : "selected"}>Válassz portot</option>${nodeInterfaces.map((name) =>
+        `<option value="${esc(name)}" ${name === interfaceName ? "selected" : ""}>${esc(name)}</option>`
+      ).join("")}</select>`
+      : `<input type="text" value="${esc(interfaceName)}" placeholder="eth0" pattern="[A-Za-z0-9_.:-]{1,15}" data-static-ip-interface data-device="${esc(device)}" required>`;
+    return `<div class="static-ip-assignment"><strong>${esc(device)}</strong><label>Port${interfaceField}</label><label>Hostrész<input type="number" min="1" max="${network.maxHost}" step="1" value="${offset}" data-static-ip-offset data-device="${esc(device)}" required></label><output data-static-ip-preview="${esc(device)}"></output></div>`;
+  }).join("");
+  updateStaticIpPreviews(network);
+}
+function openStaticIpDialog(selectedDevices) {
+  staticIpPicking = false;
+  updateDeviceOptions(selectedDevices);
+  staticIpSelectedDevices.clear();
+  updateStaticIpPickerView();
+  renderStaticIpAssignments();
+  $("#static-ip-dialog").showModal();
+}
+async function applyStaticIpBatch(event) {
+  event.preventDefault();
+  const error = $("#static-ip-error");
+  const selected = [...$("#static-ip-devices").selectedOptions].map((option) => option.value);
+  let network;
+  let addresses;
+  try {
+    if (!selected.length) throw new Error("Jelölj ki legalább egy eszközt.");
+    network = parseStaticIpNetwork($("#static-ip-network").value);
+    const offsets = [...document.querySelectorAll("[data-static-ip-offset]")].map((input) => {
+      const offset = Number(input.value);
+      if (!Number.isInteger(offset) || offset < 1 || offset > network.maxHost) {
+        throw new Error(`${input.dataset.device}: a hostrész 1 és ${network.maxHost} közötti egész szám legyen.`);
+      }
+      return [input.dataset.device, offset];
+    });
+    if (offsets.length !== selected.length) throw new Error("Ellenőrizd a kiválasztott eszközök címeit.");
+    if (new Set(offsets.map(([, offset]) => offset)).size !== offsets.length) {
+      throw new Error("Minden eszköznek külön hostrészt adj meg.");
+    }
+    const interfaces = new Map(
+      [...document.querySelectorAll("[data-static-ip-interface]")]
+        .map((input) => [input.dataset.device, input.value.trim()]),
+    );
+    if (interfaces.size !== selected.length) throw new Error("Minden eszközhöz válassz csatlakozási portot.");
+    addresses = offsets.map(([device, offset]) => {
+      const interfaceName = interfaces.get(device);
+      if (!interfaceName || !/^[A-Za-z0-9_.:-]{1,15}$/.test(interfaceName)) {
+        throw new Error(`${device}: érvényes csatlakozási portot adj meg.`);
+      }
+      const nodeInterfaces = state.nodes.find((node) => node.name === device)?.interfaces || [];
+      if (nodeInterfaces.length && !nodeInterfaces.includes(interfaceName)) {
+        throw new Error(`${device}: a kiválasztott port nem tartozik ehhez az eszközhöz.`);
+      }
+      staticIpInterfaces.set(device, interfaceName);
+      return {
+        device,
+        interface: interfaceName,
+        address: `${formatIPv4(network.base + offset)}/${network.prefix}`,
+      };
+    });
+  } catch (err) {
+    error.textContent = err.message;
+    error.hidden = false;
+    return;
+  }
+  error.hidden = true;
+  const button = $("#static-ip-apply");
+  button.disabled = true;
+  button.textContent = "Címek beállítása…";
+  const results = [];
+  for (const item of addresses) {
+    try {
+      const response = await fetch("/api/execute", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          kind: "ipv4",
+          values: { device: item.device, interface: item.interface, address: item.address },
+        }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "A cím beállítása sikertelen.");
+      if (!result.ok) throw new Error("A parancs végrehajtása nem volt sikeres.");
+      const failed = result.results.find((command) => !command.ok);
+      if (failed) throw new Error(failed.error || failed.command);
+      results.push({ ...item, ok: true });
+    } catch (err) {
+      results.push({ ...item, ok: false, error: err.message });
+    }
+  }
+  button.disabled = false;
+  button.textContent = "Címek beállítása";
+  $("#static-ip-dialog").close();
+  const succeeded = results.filter((item) => item.ok);
+  const failed = results.filter((item) => !item.ok);
+  const resultPanel = $("#execution-result");
+  resultPanel.hidden = false;
+  resultPanel.classList.toggle("error", failed.length > 0);
+  $("#execution-message").textContent = failed.length
+    ? `${succeeded.length}/${results.length} cím beállítva; hiba: ${failed.map((item) => `${item.device} (${item.error})`).join(", ")}`
+    : `${results.length} statikus IP-cím beállítva.`;
+  $("#execution-output").textContent = results.map((item) =>
+    `${item.device} (${item.interface}): ${item.address}${item.ok ? " · sikeres" : ` · hiba: ${item.error}`}`
+  ).join("\n");
+  $("#execution-output").hidden = false;
+  if (succeeded.length) await refreshState();
+}
 function setDevicePicker(active, message = "") {
+  if (active && staticIpPicking) cancelStaticIpPicker();
   pickingDevice = active;
   if (active && pickingConnect) setConnectPicker(false);
   if (active && pingPickStep) setPingPicker(false);
@@ -198,6 +480,7 @@ function chooseDevice(name) {
   $("#node-tooltip").hidden = true;
 }
 function setConnectPicker(active) {
+  if (active && staticIpPicking) cancelStaticIpPicker();
   if (active && pickingDevice) setDevicePicker(false);
   if (active && pingPickStep) setPingPicker(false);
   pickingConnect = active;
@@ -209,6 +492,7 @@ function setConnectPicker(active) {
   $("#connect-picker-status").textContent = active ? "Válassz egy eszközt a topológián (Esc: mégse)." : "";
 }
 function setPingPicker(active) {
+  if (active && staticIpPicking) cancelStaticIpPicker();
   if (active && pickingDevice) setDevicePicker(false);
   if (active && pickingConnect) setConnectPicker(false);
   pingPickStep = active ? "source" : null;
@@ -294,6 +578,96 @@ async function openConnectShell(device) {
     $("#connect-button").disabled = false;
   }
 }
+async function pollTestsCheck() {
+  if (!checkSessionId || checkPollPending) return;
+  checkPollPending = true;
+  try {
+    const response = await fetch(`/api/check/${encodeURIComponent(checkSessionId)}/output`, { cache: "no-store" });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "A tests.py ellenőrzés megszakadt.");
+    if (result.output) {
+      checkRawOutput = (checkRawOutput + result.output).slice(-200000);
+      const output = $("#check-terminal-output");
+      output.textContent = terminalText(checkRawOutput);
+      output.scrollTop = output.scrollHeight;
+    }
+    if (result.exited) {
+      $("#check-terminal-status").textContent = `Lezárult (kilépési kód: ${result.returncode})`;
+      clearInterval(checkPollTimer);
+      checkPollTimer = null;
+      checkSessionId = null;
+      $("#check-button").disabled = false;
+    }
+  } catch (error) {
+    $("#check-terminal-status").textContent = error.message;
+    $("#check-terminal-output").textContent += `\n${error.message}`;
+    clearInterval(checkPollTimer);
+    checkPollTimer = null;
+    checkSessionId = null;
+    $("#check-button").disabled = false;
+  } finally {
+    checkPollPending = false;
+  }
+}
+async function runTestsCheck() {
+  const button = $("#check-button");
+  button.disabled = true;
+  $("#check-terminal-panel").hidden = false;
+  $("#check-terminal-status").textContent = "Ellenőrzés indítása…";
+  $("#check-terminal-output").textContent = "";
+  checkRawOutput = "";
+  try {
+    const response = await fetch("/api/check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "A tests.py check nem indítható.");
+    checkSessionId = result.sessionId;
+    $("#check-terminal-status").textContent = "Fut…";
+    checkPollTimer = setInterval(pollTestsCheck, 250);
+    await pollTestsCheck();
+  } catch (error) {
+    $("#check-terminal-status").textContent = "Sikertelen";
+    $("#check-terminal-output").textContent = error.message;
+    button.disabled = false;
+  }
+}
+async function getDhcpAddress() {
+  const button = $("#dhcp-button");
+  const device = document.querySelector('#config-form [name="device"]')?.value;
+  const panel = $("#dhcp-terminal-panel");
+  const status = $("#dhcp-terminal-status");
+  const output = $("#dhcp-terminal-output");
+  button.disabled = true;
+  panel.hidden = false;
+  status.textContent = "DHCP-címkérés fut…";
+  output.textContent = "";
+  try {
+    if (!device) throw new Error("Válassz ki egy célgépet a konfigurációs űrlapon.");
+    const response = await fetch("/api/execute", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ kind: "dhcp", values: { device } }),
+    });
+    const result = await response.json();
+    if (!Array.isArray(result.results)) throw new Error(result.error || "A DHCP-címkérés nem indítható.");
+    output.textContent = result.results.map((item) => {
+      const details = [item.output, item.stderr, item.error && !item.stderr ? item.error : ""].filter(Boolean);
+      return [`$ ${item.command} (${item.ok ? "OK" : "HIBA"})`, ...details].join("\n");
+    }).join("\n\n");
+    status.textContent = result.ok
+      ? `${device}: a DHCP-kérés és az interfészek lekérdezése sikeres.`
+      : `${device}: a művelet hibával zárult; a második parancs is lefutott.`;
+    await refreshState();
+  } catch (error) {
+    status.textContent = "Sikertelen";
+    output.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+}
 async function pollConnectShell() {
   if (!connectSessionId) return;
   try {
@@ -348,6 +722,7 @@ $("#config-nav").addEventListener("click", (event) => {
 $("#config-form").addEventListener("click", (event) => {
   const button = event.target.closest("[data-pick-device]");
   if (button) setDevicePicker(!pickingDevice);
+  if (event.target.closest("[data-static-ip-batch]")) startStaticIpPicker();
 });
 $("#config-form").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -355,6 +730,7 @@ $("#config-form").addEventListener("submit", (event) => {
   const resultPanel = $("#execution-result");
   const resultMessage = $("#execution-message");
   const button = event.currentTarget.querySelector('[type="submit"]');
+  const submittedType = activeType;
   validation.textContent = "";
   resultPanel.classList.remove("error");
   resultPanel.hidden = false;
@@ -363,18 +739,29 @@ $("#config-form").addEventListener("submit", (event) => {
   fetch("/api/execute", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ kind: activeType, values: getValues(event.currentTarget) }),
+    body: JSON.stringify({ kind: submittedType, values: getValues(event.currentTarget) }),
   }).then(async (response) => {
     const result = await response.json();
     if (!response.ok && result.error) throw new Error(result.error);
     const failed = result.results.filter((item) => !item.ok);
     resultPanel.classList.toggle("error", failed.length > 0);
-    resultMessage.textContent = failed.length
-      ? `${result.machine}: ${result.results.length} parancsból ${failed.length} hibával zárult: ${failed[0].error || failed[0].command}`
-      : `${result.results.length} parancs sikeresen lefutott a(z) ${result.machine} gépen. Napló: commands.log`;
-    const outputs = result.results.filter((item) => item.output).map((item) => item.output);
-    $("#execution-output").textContent = outputs.join("\n\n");
-    $("#execution-output").hidden = !outputs.length;
+    if (submittedType === "autoRoute") {
+      resultMessage.textContent = failed.length
+        ? `Automata routing: ${failed.length} / ${result.results.length} útvonal hibázott. Első hiba: ${failed[0].error || failed[0].command}`
+        : result.message || `${result.results.length} útvonal beállítva az összes routeren. Napló: commands.log`;
+      const outputs = result.results.map((item) =>
+        `${item.machine} > ${item.command}${item.output ? `\n${item.output}` : ""}${item.error ? `\nHIBA: ${item.error}` : ""}`
+      );
+      $("#execution-output").textContent = outputs.join("\n\n");
+      $("#execution-output").hidden = !outputs.length;
+    } else {
+      resultMessage.textContent = failed.length
+        ? `${result.machine}: ${result.results.length} parancsból ${failed.length} hibával zárult: ${failed[0].error || failed[0].command}`
+        : `${result.results.length} parancs sikeresen lefutott a(z) ${result.machine} gépen. Napló: commands.log`;
+      const outputs = result.results.filter((item) => item.output).map((item) => item.output);
+      $("#execution-output").textContent = outputs.join("\n\n");
+      $("#execution-output").hidden = !outputs.length;
+    }
     await refreshState();
   }).catch((error) => {
     validation.textContent = error.message;
@@ -384,7 +771,26 @@ $("#config-form").addEventListener("submit", (event) => {
     button.disabled = false;
   });
 });
+$("#static-ip-devices").addEventListener("change", renderStaticIpAssignments);
+$("#static-ip-network").addEventListener("input", renderStaticIpAssignments);
+$("#static-ip-addresses").addEventListener("input", (event) => {
+  if (event.target.matches("[data-static-ip-interface]")) {
+    staticIpInterfaces.set(event.target.dataset.device, event.target.value);
+    return;
+  }
+  if (!event.target.matches("[data-static-ip-offset]")) return;
+  staticIpOffsets.set(event.target.dataset.device, event.target.value);
+  try {
+    updateStaticIpPreviews(parseStaticIpNetwork($("#static-ip-network").value));
+  } catch {
+    renderStaticIpAssignments();
+  }
+});
+$("#static-ip-cancel").addEventListener("click", () => $("#static-ip-dialog").close());
+$("#static-ip-form").addEventListener("submit", applyStaticIpBatch);
 $("#connect-button").addEventListener("click", () => setConnectPicker(!pickingConnect));
+$("#dhcp-button").addEventListener("click", getDhcpAddress);
+$("#check-button").addEventListener("click", runTestsCheck);
 $("#wipe-exit-button").addEventListener("click", async (event) => {
   const button = event.currentTarget;
   const confirmed = window.confirm(
@@ -450,10 +856,13 @@ function renderTopology() {
   const narrow = width < 620;
   const nodes = state.nodes;
   const links = state.links;
+  for (const name of staticIpSelectedDevices) {
+    if (!nodes.some((node) => node.name === name)) staticIpSelectedDevices.delete(name);
+  }
   const currentLayout = narrow ? "vertical" : "grid";
   if (topologyLayoutMode !== currentLayout) {
     nodePositions.clear();
-    extraTopologyHeight = 0;
+    topologyCanvasHeight = 0;
     wrap.style.height = "";
     svg.style.height = "";
     topologyLayoutMode = currentLayout;
@@ -461,7 +870,7 @@ function renderTopology() {
   wrap.style.height = "";
   svg.style.height = "";
   const baseHeight = narrow ? Math.max(wrap.clientHeight, nodes.length * 170 + 80) : wrap.clientHeight;
-  const height = baseHeight + extraTopologyHeight;
+  const height = Math.max(baseHeight, topologyCanvasHeight);
   wrap.style.height = `${height}px`;
   svg.style.height = `${height}px`;
   svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
@@ -494,22 +903,20 @@ function renderTopology() {
   for (const link of links) {
     const endpoints = link.endpoints.filter((endpoint) => positions.has(endpoint.node));
     for (let i = 0; i < endpoints.length - 1; i++) {
-      const a = endpoints[i], b = endpoints[i + 1], p1 = positions.get(a.node), p2 = positions.get(b.node);
+      const a = endpoints[i], b = endpoints[i + 1];
       edgeParts.push(`<g class="topology-edge" data-from="${esc(a.node)}" data-to="${esc(b.node)}">
         <line stroke="#50736e" stroke-width="2"/>
       </g>`);
-      labelParts.push(`<g class="endpoint-label" data-from="${esc(a.node)}" data-to="${esc(b.node)}" data-node="${esc(a.node)}" data-interface="${esc(a.interface)}" data-ip="${esc(nodeByName.get(a.node)?.ips?.[a.interface] || "")}" data-side="a">
+      for (const [endpoint, side] of [[a, "a"], [b, "b"]]) {
+        if (isSwitchNode(endpoint.node)) continue;
+        const ip = nodeByName.get(endpoint.node)?.ips?.[endpoint.interface] || "";
+        labelParts.push(`<g class="endpoint-label" data-from="${esc(a.node)}" data-to="${esc(b.node)}" data-node="${esc(endpoint.node)}" data-interface="${esc(endpoint.interface)}" data-ip="${esc(ip)}" data-side="${side}">
           <rect y="-17" height="34" rx="6"/>
-          <text class="endpoint-node-label" text-anchor="middle" y="-14">${esc(a.node)}</text>
-          <text class="interface-label" text-anchor="middle" y="-3">${esc(a.interface)}</text>
-          <text class="ip-label" text-anchor="middle" y="11">${esc(nodeByName.get(a.node)?.ips?.[a.interface] || "IP nem ismert")}</text>
-        </g>
-        <g class="endpoint-label" data-from="${esc(a.node)}" data-to="${esc(b.node)}" data-node="${esc(b.node)}" data-interface="${esc(b.interface)}" data-ip="${esc(nodeByName.get(b.node)?.ips?.[b.interface] || "")}" data-side="b">
-          <rect y="-17" height="34" rx="6"/>
-          <text class="endpoint-node-label" text-anchor="middle" y="-14">${esc(b.node)}</text>
-          <text class="interface-label" text-anchor="middle" y="-3">${esc(b.interface)}</text>
-          <text class="ip-label" text-anchor="middle" y="11">${esc(nodeByName.get(b.node)?.ips?.[b.interface] || "IP nem ismert")}</text>
+          <text class="endpoint-node-label" text-anchor="middle" y="-14">${esc(endpoint.node)}</text>
+          <text class="interface-label" text-anchor="middle" y="-3">${esc(endpoint.interface)}</text>
+          <text class="ip-label" text-anchor="middle" y="11">${esc(ip || "IP nem ismert")}</text>
         </g>`);
+      }
     }
   }
   for (const node of nodes) {
@@ -529,6 +936,10 @@ function renderTopology() {
   updateReachabilityView();
   if (pickingDevice) setDevicePicker(true);
   if (pickingConnect) setConnectPicker(true);
+  if (staticIpPicking) updateStaticIpPickerView();
+  else svg.querySelectorAll(".topology-node").forEach((node) => {
+    node.classList.toggle("static-ip-selected", staticIpSelectedDevices.has(node.dataset.node));
+  });
   if (pingPickStep) {
     svg.classList.add("picking-ping");
     svg.querySelectorAll(".topology-node").forEach((node) => node.classList.add("pick-target"));
@@ -646,9 +1057,8 @@ function updateTopologyGeometry(expandAttempts = 0) {
       maxLabelBottom + 31 + deferred.length * 56
     );
     const nextHeight = Math.max(previousHeight + deferred.length * 48 + 100, neededBottom + 25);
-    const growth = nextHeight - previousHeight;
     for (const position of nodePositions.values()) position.y *= previousHeight / nextHeight;
-    extraTopologyHeight += growth;
+    topologyCanvasHeight = nextHeight;
     $("#topology-wrap").style.height = `${nextHeight}px`;
     svg.style.height = `${nextHeight}px`;
     svg.setAttribute("viewBox", `0 0 ${viewBox.width} ${nextHeight}`);
@@ -675,9 +1085,8 @@ function updateTopologyGeometry(expandAttempts = 0) {
     const requiredHeight = y + 8;
     if (requiredHeight > viewBox.height) {
       const previousHeight = viewBox.height;
-      const growth = requiredHeight - previousHeight;
       for (const position of nodePositions.values()) position.y *= previousHeight / requiredHeight;
-      extraTopologyHeight += growth;
+      topologyCanvasHeight = requiredHeight;
       $("#topology-wrap").style.height = `${requiredHeight}px`;
       svg.style.height = `${requiredHeight}px`;
       svg.setAttribute("viewBox", `0 0 ${viewBox.width} ${requiredHeight}`);
@@ -723,11 +1132,15 @@ function statusLabel(status) {
   })[status] || "Ismeretlen állapot";
 }
 
+function isSwitchNode(name) {
+  return name.toLowerCase().startsWith("sw");
+}
+
 function showNodeTooltip(name, event) {
   const node = state.nodes.find((item) => item.name === name);
   if (!node) return;
   const links = state.links.filter((link) => link.endpoints.some((endpoint) => endpoint.node === name));
-  const addresses = Object.entries(node.ips || {}).map(([iface, ip]) => `${iface}: ${ip}`);
+  const addresses = isSwitchNode(name) ? [] : Object.entries(node.ips || {}).map(([iface, ip]) => `${iface}: ${ip}`);
   const tooltip = $("#node-tooltip");
   const status = statusLabel(node.status);
   tooltip.innerHTML = `<strong>${esc(node.name)}</strong><span>Állapot: ${status}</span><span>Csatlakozók: ${esc((node.interfaces || []).join(", ") || "nincs")}</span><span>IP-címek: ${addresses.length ? addresses.map(esc).join("<br>") : "nincs ismert IP"}</span><span>Kapcsolatok: ${links.length ? links.map((link) => esc(link.name)).join(", ") : "nincs"}</span>`;
@@ -747,7 +1160,7 @@ function clearSelection() {
 
 $("#topology").addEventListener("pointerdown", (event) => {
   if (event.button !== 0) return;
-  if (pickingDevice || pickingConnect || pingPickStep) return;
+  if (pickingDevice || pickingConnect || pingPickStep || staticIpPicking) return;
   const node = event.target.closest(".topology-node");
   if (!node) return;
   event.preventDefault();
@@ -793,6 +1206,14 @@ $("#topology-wrap").addEventListener("pointerleave", () => {
 });
 $("#topology").addEventListener("click", (event) => {
   const node = event.target.closest(".topology-node");
+  if (node && staticIpPicking) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (staticIpSelectedDevices.has(node.dataset.node)) staticIpSelectedDevices.delete(node.dataset.node);
+    else staticIpSelectedDevices.add(node.dataset.node);
+    updateStaticIpPickerView();
+    return;
+  }
   if (node && pingPickStep) {
     event.preventDefault();
     event.stopPropagation();
@@ -823,12 +1244,22 @@ $("#topology").addEventListener("click", (event) => {
     setPingPicker(false);
     return;
   }
+  if (!node && staticIpPicking) {
+    cancelStaticIpPicker();
+    return;
+  }
   if (!node) clearSelection();
 });
 $("#topology").addEventListener("keydown", (event) => {
   const node = event.target.closest(".topology-node");
   if (node && (event.key === "Enter" || event.key === " ")) {
     event.preventDefault();
+    if (staticIpPicking) {
+      if (staticIpSelectedDevices.has(node.dataset.node)) staticIpSelectedDevices.delete(node.dataset.node);
+      else staticIpSelectedDevices.add(node.dataset.node);
+      updateStaticIpPickerView();
+      return;
+    }
     if (pickingConnect) {
       openConnectShell(node.dataset.node);
       return;
@@ -842,7 +1273,8 @@ $("#topology").addEventListener("keydown", (event) => {
 });
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
-    if (pickingConnect) setConnectPicker(false);
+    if (staticIpPicking) cancelStaticIpPicker();
+    else if (pickingConnect) setConnectPicker(false);
     else if (pickingDevice) setDevicePicker(false);
     else if (pingPickStep) setPingPicker(false);
     else clearSelection();

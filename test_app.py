@@ -2,6 +2,7 @@ import base64
 import json
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import ModuleType
@@ -16,6 +17,7 @@ def sample_kea_values():
         "interfaces": "eth1 eth2",
         "validLifetime": "600",
         "maxValidLifetime": "7200",
+        "subnetCount": "2",
         "subnet1": "172.16.0.0/24",
         "poolStart1": "172.16.0.2",
         "poolEnd1": "172.16.0.200",
@@ -26,6 +28,19 @@ def sample_kea_values():
         "poolEnd2": "172.16.1.200",
         "router2": "172.16.1.1",
         "dns2": "80.244.99.200",
+    }
+
+
+def sample_auto_route_state():
+    return {
+        "source": "kathara",
+        "error": None,
+        "nodes": [
+            {"name": "r3", "interfaces": ["eth0", "eth1"], "ips": {"eth0": "14.0.0.2/24", "eth1": "15.0.0.1/24"}},
+            {"name": "pc1", "interfaces": ["eth0"], "ips": {"eth0": "99.0.0.2/24"}},
+            {"name": "r1", "interfaces": ["eth0"], "ips": {"eth0": "13.0.0.1/24"}},
+            {"name": "r2", "interfaces": ["eth0", "eth1"], "ips": {"eth0": "13.0.0.2/24", "eth1": "14.0.0.1/24"}},
+        ],
     }
 
 
@@ -229,6 +244,71 @@ class LabStateTests(unittest.TestCase):
             self.assertEqual(run.call_args.args[0], ["/usr/bin/kathara", "lstart", "-d", str(root)])
             self.assertFalse(run.call_args.kwargs.get("shell", False))
 
+    def test_start_lab_prefers_tests_py_next_to_lab_directory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            parent = Path(temp)
+            root = parent / "lab"
+            root.mkdir()
+            (root / "lab.conf").write_text("r1[0]=lan\n", encoding="utf-8")
+            (parent / "tests.py").write_text("# launcher\n", encoding="utf-8")
+            with patch.object(app, "LAB_DIR", root), \
+                 patch.object(app.subprocess, "run", return_value=type("Result", (), {"returncode": 0})()) as run:
+                app.start_lab()
+        self.assertEqual(run.call_args.args[0], [app.sys.executable, "-u", "tests.py", "start"])
+        self.assertEqual(run.call_args.kwargs["cwd"], parent)
+        self.assertIsNone(run.call_args.kwargs["stdout"])
+        self.assertIsNone(run.call_args.kwargs["stderr"])
+        self.assertNotIn("capture_output", run.call_args.kwargs)
+
+    def test_start_lab_surfaces_tests_py_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            parent = Path(temp)
+            root = parent / "lab"
+            root.mkdir()
+            (root / "lab.conf").write_text("r1[0]=lan\n", encoding="utf-8")
+            (parent / "tests.py").write_text("# launcher\n", encoding="utf-8")
+            with patch.object(app, "LAB_DIR", root), \
+                 patch.object(app.subprocess, "run", return_value=type("Result", (), {"returncode": 2})()):
+                with self.assertRaisesRegex(RuntimeError, "tests.py start sikertelen"):
+                    app.start_lab()
+
+    def test_check_code_prompt_retries_until_given_a_valid_code(self):
+        code = "Ab12Cd34Ef56"
+        with patch("builtins.input", side_effect=["", "bad-code", code]) as prompt, \
+             patch("builtins.print") as output:
+            self.assertEqual(app.prompt_check_code(), code)
+        self.assertEqual(prompt.call_count, 3)
+        self.assertEqual(output.call_count, 2)
+
+    def test_tests_check_streams_child_output(self):
+        with tempfile.TemporaryDirectory() as temp:
+            parent = Path(temp)
+            lab = parent / "lab"
+            lab.mkdir()
+            (lab / "lab.conf").write_text("r1[0]=lan\n", encoding="utf-8")
+            (parent / "tests.py").write_text(
+                "import sys\n"
+                "print('CHECK OUTPUT ' + ' '.join(sys.argv[1:]), flush=True)\n"
+                "print('CHECK STDERR', file=sys.stderr, flush=True)\n",
+                encoding="utf-8",
+            )
+            with patch.object(app, "LAB_DIR", lab), patch.object(app, "CHECK_CODE", "Ab12Cd34Ef56"):
+                session_id = app.start_tests_check()
+                deadline = time.monotonic() + 5
+                chunks = []
+                while True:
+                    result = app.read_tests_check_output(session_id)
+                    chunks.append(result["output"])
+                    if result["exited"]:
+                        self.assertEqual(result["returncode"], 0)
+                        break
+                    if time.monotonic() >= deadline:
+                        self.fail("tests.py check did not exit")
+                    time.sleep(0.01)
+        output = "".join(chunks)
+        self.assertIn("CHECK OUTPUT check Ab12Cd34Ef56", output)
+        self.assertIn("CHECK STDERR", output)
+
     def test_start_lab_skips_when_lab_conf_is_missing(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(app, "LAB_DIR", Path(temp)), \
              patch.object(app.subprocess, "run") as run:
@@ -289,36 +369,177 @@ class LabStateTests(unittest.TestCase):
             (root / "lab.conf").write_text("r1[0]=lan\n", encoding="utf-8")
             with patch.object(app, "LAB_DIR", root):
                 machine, commands = app.build_commands("ipv4", {
-                    "device": "r1", "interface": "eth2", "mode": "static", "address": "10.0.0.1/24",
+                    "device": "r1", "interface": "eth2", "address": "10.0.0.1/24",
                 })
                 self.assertEqual(machine, "r1")
                 self.assertEqual(commands, [
                     ["ip", "link", "set", "dev", "eth2", "up"],
                     ["ip", "addr", "add", "10.0.0.1/24", "dev", "eth2"],
                 ])
+                _, commands = app.build_commands("dhcp", {"device": "r1"})
+                self.assertEqual(commands, [["dhclient", "-v"], ["ip", "-br", "addr"]])
+                _, commands = app.build_commands("route", {
+                    "device": "r1", "destination": " Default ", "gateway": "172.16.0.1", "interface": "eth0",
+                })
+                self.assertEqual(commands, [["ip", "route", "add", "default", "dev", "eth0", "via", "172.16.0.1"]])
+                _, commands = app.build_commands("route", {
+                    "device": "r1", "destination": "10.10.0.0/16", "gateway": "172.16.0.1", "interface": "eth0",
+                })
+                self.assertEqual(commands, [["ip", "route", "add", "10.10.0.0/16", "via", "172.16.0.1", "dev", "eth0"]])
                 with self.assertRaises(ValueError):
                     app.build_commands("arbitrary", {"device": "r1", "command": "touch /tmp/pwn"})
                 with self.assertRaises(ValueError):
-                    app.build_commands("ipv4", {"device": "r2", "interface": "eth0", "mode": "dhcp"})
+                    app.build_commands("dhcp", {"device": "r2"})
 
-    def test_execute_uses_kathara_exec_and_logs_without_timestamp(self):
+    def test_port_forward_matches_external_destination_address(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "lab.conf").write_text("r1[0]=wan\n", encoding="utf-8")
+            with patch.object(app, "LAB_DIR", root):
+                _, commands = app.build_commands("forward", {
+                    "device": "r1",
+                    "protocol": "tcp",
+                    "externalAddress": "218.112.156.2",
+                    "externalPort": "80",
+                    "target": "192.168.3.3:80",
+                    "interface": "eth0",
+                })
+                with self.assertRaisesRegex(ValueError, "Külső IPv4 cím"):
+                    app.build_commands("forward", {
+                        "device": "r1",
+                        "protocol": "tcp",
+                        "externalAddress": "not-an-ip",
+                        "externalPort": "80",
+                        "target": "192.168.3.3:80",
+                    })
+        self.assertEqual(commands, [
+            ["sysctl", "-w", "net.ipv4.ip_forward=1"],
+            [
+                "iptables", "-t", "nat", "-A", "PREROUTING", "-i", "eth0", "-d", "218.112.156.2",
+                "-p", "tcp", "--dport", "80", "-j", "DNAT", "--to-destination", "192.168.3.3:80",
+            ],
+            ["iptables", "-A", "FORWARD", "-p", "tcp", "-d", "192.168.3.3", "--dport", "80", "-j", "ACCEPT"],
+        ])
+
+    def test_firewall_can_insert_echo_reply_rule_for_host_source(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "lab.conf").write_text("r1[0]=lan\n", encoding="utf-8")
+            with patch.object(app, "LAB_DIR", root):
+                _, commands = app.build_commands("firewall", {
+                    "device": "r1",
+                    "chain": "FORWARD",
+                    "action": "DROP",
+                    "protocol": "icmp",
+                    "icmpType": "echo-reply",
+                    "source": "95.140.44.2",
+                    "port": "",
+                })
+                with self.assertRaisesRegex(ValueError, "ICMP protokollhoz"):
+                    app.build_commands("firewall", {
+                        "device": "r1",
+                        "chain": "FORWARD",
+                        "action": "DROP",
+                        "protocol": "tcp",
+                        "icmpType": "echo-reply",
+                        "source": "",
+                        "port": "",
+                    })
+        self.assertEqual(commands, [[
+            "iptables", "-I", "FORWARD", "-t", "filter", "-p", "icmp", "--icmp-type", "echo-reply",
+            "-s", "95.140.44.2", "-j", "DROP",
+        ]])
+
+    def test_dhcp_runs_address_query_even_when_client_fails(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "lab.conf").write_text("r1[0]=lan\n", encoding="utf-8")
             log = root / "commands.log"
-            completed = type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})()
-            payload = {"device": "r1", "interface": "eth2", "mode": "dhcp"}
+            failed = type("Result", (), {"returncode": 1, "stdout": "", "stderr": "dhclient failed"})()
+            completed = type("Result", (), {"returncode": 0, "stdout": "eth0 UP 10.0.0.2/24", "stderr": ""})()
             with patch.object(app, "LAB_DIR", root), patch.object(app, "COMMAND_LOG", log), \
                  patch.object(app.shutil, "which", return_value="/usr/bin/kathara"), \
-                 patch.object(app.subprocess, "run", return_value=completed) as run:
-                result = app.execute_generated("ipv4", payload)
-            self.assertTrue(result["ok"])
-            self.assertEqual(run.call_args.args[0], [
-                "/usr/bin/kathara", "exec", "-d", str(root), "r1", "--", "udhcpc", "-i", "eth2",
+                 patch.object(app.subprocess, "run", side_effect=[failed, completed]) as run:
+                result = app.execute_generated("dhcp", {"device": "r1"})
+            self.assertFalse(result["ok"])
+            self.assertEqual(len(result["results"]), 2)
+            self.assertFalse(result["results"][0]["ok"])
+            self.assertEqual(result["results"][0]["stderr"], "dhclient failed")
+            self.assertTrue(result["results"][1]["ok"])
+            self.assertEqual(result["results"][1]["output"], "eth0 UP 10.0.0.2/24")
+            self.assertEqual([call.args[0] for call in run.call_args_list], [
+                ["/usr/bin/kathara", "exec", "-d", str(root), "r1", "--", "dhclient", "-v"],
+                ["/usr/bin/kathara", "exec", "-d", str(root), "r1", "--", "ip", "-br", "addr"],
             ])
             self.assertFalse(run.call_args.kwargs.get("shell", False))
-            self.assertEqual(run.call_args.kwargs["errors"], "replace")
-            self.assertEqual(log.read_text(encoding="utf-8"), "r1 > udhcpc -i eth2\n")
+            self.assertEqual(run.call_args_list[0].kwargs["errors"], "replace")
+            self.assertEqual(log.read_text(encoding="utf-8"), "r1 > dhclient -v\nr1 > ip -br addr\n")
+
+    def test_auto_route_builds_routes_across_router_chain(self):
+        self.assertEqual(app.build_auto_route_commands(sample_auto_route_state()), [
+            ("r1", ["ip", "route", "add", "14.0.0.0/24", "dev", "eth0", "via", "13.0.0.2"]),
+            ("r1", ["ip", "route", "add", "15.0.0.0/24", "dev", "eth0", "via", "13.0.0.2"]),
+            ("r2", ["ip", "route", "add", "15.0.0.0/24", "dev", "eth1", "via", "14.0.0.2"]),
+            ("r3", ["ip", "route", "add", "13.0.0.0/24", "dev", "eth0", "via", "14.0.0.1"]),
+        ])
+
+    def test_auto_route_executes_commands_on_all_routers(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            log = root / "commands.log"
+            completed = type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+            with patch.object(app, "LAB_DIR", root), patch.object(app, "COMMAND_LOG", log), \
+                 patch.object(app, "read_lab_state", return_value=sample_auto_route_state()), \
+                 patch.object(app.shutil, "which", return_value="/usr/bin/kathara"), \
+                 patch.object(app.subprocess, "run", return_value=completed) as run:
+                result = app.execute_generated("autoRoute", {})
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["routers"], ["r1", "r2", "r3"])
+            self.assertEqual(len(result["results"]), 4)
+            self.assertEqual(
+                [call.args[0][4] for call in run.call_args_list],
+                ["r1", "r1", "r2", "r3"],
+            )
+            self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), 4)
+
+    def test_nat_continues_when_ip_forward_is_already_enabled(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "lab.conf").write_text("r4[0]=lan\n", encoding="utf-8")
+            log = root / "commands.log"
+            denied = type("Result", (), {
+                "returncode": 1, "stdout": "", "stderr": 'sysctl: permission denied on key "net.ipv4.ip_forward"',
+            })()
+            enabled = type("Result", (), {"returncode": 0, "stdout": "1\n", "stderr": ""})()
+            applied = type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+            with patch.object(app, "LAB_DIR", root), patch.object(app, "COMMAND_LOG", log), \
+                 patch.object(app.shutil, "which", return_value="/usr/bin/kathara"), \
+                 patch.object(app.subprocess, "run", side_effect=[denied, enabled, applied]) as run:
+                result = app.execute_generated("nat", {
+                    "device": "r4", "interface": "eth1", "source": "192.168.10.0/24",
+                })
+            self.assertTrue(result["ok"])
+            self.assertEqual(len(result["results"]), 2)
+            self.assertIn("már engedélyezve", result["results"][0]["output"])
+            self.assertEqual(len(run.call_args_list), 3)
+            self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), 3)
+
+    def test_nat_explains_how_to_enable_ip_forward_when_denied(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "lab.conf").write_text("r4[0]=lan\n", encoding="utf-8")
+            denied = type("Result", (), {
+                "returncode": 1, "stdout": "", "stderr": 'sysctl: permission denied on key "net.ipv4.ip_forward"',
+            })()
+            disabled = type("Result", (), {"returncode": 0, "stdout": "0\n", "stderr": ""})()
+            with patch.object(app, "LAB_DIR", root), patch.object(app, "COMMAND_LOG", root / "commands.log"), \
+                 patch.object(app.shutil, "which", return_value="/usr/bin/kathara"), \
+                 patch.object(app.subprocess, "run", side_effect=[denied, disabled]) as run:
+                result = app.execute_generated("nat", {"device": "r4", "interface": "eth1", "source": ""})
+            self.assertFalse(result["ok"])
+            self.assertIn('r4[sysctl]="net.ipv4.ip_forward=1"', result["results"][0]["error"])
+            self.assertEqual(len(result["results"]), 1)
+            self.assertEqual(len(run.call_args_list), 2)
 
     def test_kea_config_matches_sample_and_is_valid_json(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -357,9 +578,65 @@ class LabStateTests(unittest.TestCase):
         self.assertEqual(install[2], app.KEA_CONFIG_INSTALL_SCRIPT)
         self.assertNotIn("172.16.0.0", install[2])
         self.assertEqual(json.loads(base64.b64decode(install[4]))["Dhcp4"]["valid-lifetime"], 600)
-        self.assertIn('[ -e "$backup" ] || [ -L "$backup" ]', install[2])
-        self.assertEqual(commands[1], ["systemctl", "start", "kea-dhcp4-server"])
+        self.assertIn('if [ ! -e "$backup" ] && [ ! -L "$backup" ]; then', install[2])
+        self.assertNotIn("Backup already exists", install[2])
+        self.assertEqual(commands[1], ["sh", "-c", app.KEA_SERVICE_ACTIVATE_SCRIPT])
+        self.assertIn("systemctl restart kea-dhcp4-server", commands[1][2])
+        self.assertIn("systemctl start kea-dhcp4-server", commands[1][2])
         self.assertEqual(commands[2], ["systemctl", "status", "--no-pager", "kea-dhcp4-server"])
+
+    def test_kea_accepts_a_pool_with_exactly_two_addresses(self):
+        values = sample_kea_values()
+        values.update(poolStart1="172.16.0.10", poolEnd1="172.16.0.11")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "lab.conf").write_text("r3[1]=lan0\nr3[2]=lan1\n", encoding="utf-8")
+            with patch.object(app, "LAB_DIR", root):
+                _, config = app.build_kea_config(values)
+        self.assertEqual(config["Dhcp4"]["subnet4"][0]["pools"], [
+            {"pool": "172.16.0.10 - 172.16.0.11"},
+        ])
+
+    def test_kea_omits_dns_option_when_dns_fields_are_empty(self):
+        values = sample_kea_values()
+        values.update(dns1="", dns2="")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "lab.conf").write_text("r3[1]=lan0\nr3[2]=lan1\n", encoding="utf-8")
+            with patch.object(app, "LAB_DIR", root):
+                _, config = app.build_kea_config(values)
+        for subnet in config["Dhcp4"]["subnet4"]:
+            self.assertNotIn(
+                "domain-name-servers",
+                [option["name"] for option in subnet["option-data"]],
+            )
+
+    def test_kea_supports_one_to_three_selected_subnets(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "lab.conf").write_text("r3[1]=lan0\nr3[2]=lan1\n", encoding="utf-8")
+            with patch.object(app, "LAB_DIR", root):
+                one = sample_kea_values()
+                one["subnetCount"] = "1"
+                one["subnet2"] = "invalid and ignored"
+                _, one_config = app.build_kea_config(one)
+                three = sample_kea_values()
+                three.update(
+                    subnetCount="3",
+                    subnet3="172.16.2.0/24",
+                    poolStart3="172.16.2.2",
+                    poolEnd3="172.16.2.200",
+                    router3="172.16.2.1",
+                    dns3="80.244.99.200",
+                )
+                _, three_config = app.build_kea_config(three)
+                for count in ("0", "4", "not-a-number"):
+                    invalid = sample_kea_values()
+                    invalid["subnetCount"] = count
+                    with self.subTest(count=count), self.assertRaises(ValueError):
+                        app.build_kea_config(invalid)
+        self.assertEqual(len(one_config["Dhcp4"]["subnet4"]), 1)
+        self.assertEqual(len(three_config["Dhcp4"]["subnet4"]), 3)
 
     def test_kea_rejects_bad_lifetimes_interfaces_pool_router_dns_and_overlap(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -392,7 +669,7 @@ class LabStateTests(unittest.TestCase):
                     with self.subTest(values=values), self.assertRaises(ValueError):
                         app.build_kea_config(values)
 
-    def test_kea_execute_installs_starts_and_checks_service_in_order(self):
+    def test_kea_execute_installs_and_activates_service_in_order(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "lab.conf").write_text("r3[1]=lan0\nr3[2]=lan1\n", encoding="utf-8")
@@ -410,17 +687,15 @@ class LabStateTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual([call.args[0][6:9] for call in run.call_args_list], [
             ["sh", "-c", app.KEA_CONFIG_INSTALL_SCRIPT],
-            ["systemctl", "start", "kea-dhcp4-server"],
+            ["sh", "-c", app.KEA_SERVICE_ACTIVATE_SCRIPT],
             ["systemctl", "status", "--no-pager"],
         ])
         self.assertEqual(result["results"][-1]["output"], "Active: active (running)")
         self.assertEqual(len(log_lines), 3)
         self.assertIn("validated Kea DHCPv4 config", log_lines[0])
         self.assertNotIn(base64.b64encode(b"172.16.0.0").decode(), log_lines[0])
-        self.assertEqual(log_lines[1:], [
-            "r3 > systemctl start kea-dhcp4-server",
-            "r3 > systemctl status --no-pager kea-dhcp4-server",
-        ])
+        self.assertEqual(log_lines[1], "r3 > restart active Kea DHCPv4 service or start inactive service")
+        self.assertEqual(log_lines[2], "r3 > systemctl status --no-pager kea-dhcp4-server")
 
 
 if __name__ == "__main__":

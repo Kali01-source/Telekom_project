@@ -46,8 +46,14 @@
         <div class="topology-controls">
           <button id="connect-button" class="connect-button" type="button">Connect</button>
           <button id="ping-button" class="ping-button" type="button">Ping</button>
+          <button id="dhcp-button" class="connect-button" type="button">Get DHCP address</button>
+          <button id="check-button" class="connect-button" type="button">Check</button>
           <span id="connect-picker-status" class="connect-picker-status" role="status" hidden></span>
         </div>
+        <section id="dhcp-terminal-panel" class="terminal-panel" aria-label="DHCP-címkérés kimenete" hidden>
+          <div class="terminal-heading"><div><strong>DHCP address</strong><span id="dhcp-terminal-status">Készen áll</span></div></div>
+          <pre id="dhcp-terminal-output" class="terminal-output" aria-live="polite"></pre>
+        </section>
         <section id="terminal-panel" class="terminal-panel" aria-label="Kathará shell" hidden>
           <div class="terminal-heading"><div><strong id="terminal-title">Kathará shell</strong><span id="terminal-status">Kapcsolódás…</span></div><button id="close-terminal" type="button" class="copy-button">Shell bezárása</button></div>
           <pre id="terminal-output" class="terminal-output" aria-live="polite"></pre>
@@ -56,6 +62,10 @@
             <input id="terminal-input" type="text" autocomplete="off" spellcheck="false" placeholder="Parancs beírása…">
             <button type="submit" class="generate-button">Küldés</button>
           </form>
+        </section>
+        <section id="check-terminal-panel" class="terminal-panel" aria-label="tests.py Check terminál" hidden>
+          <div class="terminal-heading"><div><strong>tests.py check</strong><span id="check-terminal-status">Indítás…</span></div></div>
+          <pre id="check-terminal-output" class="terminal-output" aria-live="polite"></pre>
         </section>
         <div id="reachability" class="reachability" aria-live="polite" hidden></div>
         <div class="topology-footer"><span><i class="dot dot-running"></i> Fut</span><span><i class="dot dot-stopped"></i> Leállítva</span><span><i class="dot dot-unknown"></i> Ismeretlen állapot</span></div>
@@ -70,14 +80,15 @@
       <div class="config-layout">
         <nav class="config-nav" id="config-nav" aria-label="Konfiguráció típusa">
           <button class="config-tab active" data-type="ipv4">IPv4 címzés</button>
+          <button class="config-tab" data-type="kea">DHCP szerver</button>
           <button class="config-tab" data-type="route">Statikus útvonal</button>
+          <button class="config-tab" data-type="autoRoute">Automata routing</button>
           <button class="config-tab" data-type="firewall">Tűzfal</button>
           <button class="config-tab" data-type="nat">NAT / Masquerade</button>
           <button class="config-tab" data-type="forward">Port forwarding</button>
           <button class="config-tab" data-type="stp">STP / Bridge</button>
           <button class="config-tab" data-type="ospf">OSPF</button>
           <button class="config-tab" data-type="dns">DNS</button>
-          <button class="config-tab" data-type="kea">Kea DHCPv4</button>
         </nav>
         <div class="config-content">
           <form id="config-form" autocomplete="off"></form>
@@ -88,6 +99,26 @@
         </div>
       </div>
     </section>
+    <dialog id="static-ip-dialog" class="static-ip-dialog" aria-labelledby="static-ip-title">
+      <form id="static-ip-form" autocomplete="off">
+        <div class="static-ip-dialog-heading">
+          <div><p class="eyebrow">STATIKUS IPv4</p><h2 id="static-ip-title">Több eszköz címzése</h2></div>
+          <button id="static-ip-cancel" class="copy-button" type="button">Mégse</button>
+        </div>
+        <label for="static-ip-devices">Eszközök kijelölése</label>
+        <select id="static-ip-devices" multiple size="7" required></select>
+        <small>Jelölj ki egy vagy több eszközt. Több kijelöléshez használd a Ctrl vagy Shift billentyűt.</small>
+        <small>Eszközönként válaszd ki azt a portot (például eth0 vagy eth1), amelyik a címzett hálózathoz csatlakozik.</small>
+        <label for="static-ip-network">Hálózati cím / prefix</label>
+        <input id="static-ip-network" type="text" value="172.23.200.0/24" spellcheck="false" required>
+        <small>Például 172.23.200.0/24. Eszközönként a hostrészt adhatod meg.</small>
+        <p id="static-ip-error" class="static-ip-error" role="alert" hidden></p>
+        <div id="static-ip-addresses" class="static-ip-addresses"></div>
+        <div class="static-ip-dialog-actions">
+          <button id="static-ip-apply" class="generate-button" type="submit">Címek beállítása</button>
+        </div>
+      </form>
+    </dialog>
     <footer>Helyi Kathará segédprogram <span>·</span> A parancsok csak a kiválasztott labor gépén futnak.</footer>
   </main>
   <script src="/app.js" defer></script>

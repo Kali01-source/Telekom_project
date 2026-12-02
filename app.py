@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+from collections import deque
 import errno
 import ipaddress
 import json
@@ -17,6 +18,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -30,7 +32,9 @@ ROOT = Path(__file__).resolve().parent
 _IS_WINDOWS = os.name == "nt"
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8000"))
-LAB_DIR = Path(os.environ.get("KATHARA_LAB_DIR", ROOT)).expanduser().resolve()
+LAB_DIR = Path(
+    os.environ.get("KATHARA_LAB_DIR", str(ROOT.parent / "zh_minta" / "lab"))
+).expanduser().resolve()
 COMMAND_LOG = ROOT / "commands.log"
 MACHINE_LINK_RE = re.compile(r"^\s*([A-Za-z0-9_.-]+)\[(\d+)\]\s*=\s*(.*?)\s*$")
 IP_COMMAND_RE = re.compile(
@@ -42,19 +46,18 @@ IFCONFIG_RE = re.compile(
     r"(\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?)"
 )
 MACHINE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,63}$")
+ROUTER_NAME_RE = re.compile(r"^r(\d+)$", re.IGNORECASE)
 KEA_CONFIG_INSTALL_SCRIPT = """set -eu
 config=/etc/kea/kea-dhcp4.conf
 backup=/etc/kea/kea-dhcp4.conf.old
 tmp=$(mktemp /etc/kea/.kea-dhcp4.conf.XXXXXX)
 trap 'rm -f "$tmp"' EXIT
-if [ -e "$backup" ] || [ -L "$backup" ]; then
-  echo "Backup already exists: $backup" >&2
-  exit 1
-fi
 printf '%s' "$1" | base64 -d > "$tmp"
 chmod 0644 "$tmp"
 if [ -e "$config" ] || [ -L "$config" ]; then
-  mv -- "$config" "$backup"
+  if [ ! -e "$backup" ] && [ ! -L "$backup" ]; then
+    mv -- "$config" "$backup"
+  fi
 fi
 if ! mv -- "$tmp" "$config"; then
   if [ -e "$backup" ] && [ ! -e "$config" ]; then
@@ -63,11 +66,20 @@ if ! mv -- "$tmp" "$config"; then
   exit 1
 fi
 trap - EXIT"""
+KEA_SERVICE_ACTIVATE_SCRIPT = """if systemctl is-active --quiet kea-dhcp4-server; then
+  systemctl restart kea-dhcp4-server
+else
+  systemctl start kea-dhcp4-server
+fi"""
 _PTY_SESSIONS: dict[str, dict] = {}
 _PTY_LOCK = threading.Lock()
 _LOG_LOCK = threading.Lock()
 _WIPE_LOCK = threading.Lock()
 _WIPE_COMPLETED = False
+CHECK_CODE_RE = re.compile(r"^[A-Za-z0-9]{12}$")
+CHECK_CODE: str | None = None
+_CHECK_SESSIONS: dict[str, dict] = {}
+_CHECK_LOCK = threading.Lock()
 
 
 def _read_lab_machines() -> set[str]:
@@ -117,7 +129,7 @@ def _port(value: str, label: str) -> str:
     return value
 
 
-def _kea_subnet(values: dict, index: int, dns_default: str) -> dict:
+def _kea_subnet(values: dict, index: int) -> dict:
     network_value = _value(values, f"subnet{index}", f"{index}. alhálózat")
     try:
         network = ipaddress.IPv4Network(network_value, strict=True)
@@ -147,24 +159,25 @@ def _kea_subnet(values: dict, index: int, dns_default: str) -> dict:
     if int(pool_start) <= int(router) <= int(pool_end):
         raise ValueError(f"{index}. router cím nem lehet a kiosztható pool tartományában.")
 
-    dns_text = _value(values, f"dns{index}", f"{index}. DNS szerverek", required=False) or dns_default
+    dns_text = _value(values, f"dns{index}", f"{index}. DNS szerverek", required=False)
     dns_servers = [item.strip() for item in dns_text.split(",") if item.strip()]
-    if not dns_servers:
-        raise ValueError(f"{index}. DNS szerver: legalább egy IPv4 cím szükséges.")
     for server in dns_servers:
         try:
             ipaddress.IPv4Address(server)
         except ipaddress.AddressValueError as exc:
             raise ValueError(f"{index}. DNS szerverek: csak érvényes IPv4 címek adhatók meg.") from exc
 
+    options = [
+        {"name": "routers", "data": str(router)},
+        {"name": "subnet-mask", "data": str(network.netmask)},
+    ]
+    if dns_servers:
+        options.append({"name": "domain-name-servers", "data": ", ".join(dns_servers)})
+
     return {
         "subnet": str(network),
         "pools": [{"pool": f"{pool_start} - {pool_end}"}],
-        "option-data": [
-            {"name": "routers", "data": str(router)},
-            {"name": "subnet-mask", "data": str(network.netmask)},
-            {"name": "domain-name-servers", "data": ", ".join(dns_servers)},
-        ],
+        "option-data": options,
     }
 
 
@@ -198,11 +211,12 @@ def build_kea_config(values: object) -> tuple[str, dict]:
     max_valid_lifetime = lifetime("maxValidLifetime", "Maximális bérleti idő")
     if max_valid_lifetime < valid_lifetime:
         raise ValueError("A maximális bérleti idő nem lehet kisebb az alapértelmezettnél.")
-    dns_default = "80.244.99.200"
-    subnet1 = _kea_subnet(values, 1, dns_default)
-    subnet2 = _kea_subnet(values, 2, dns_default)
-    if ipaddress.IPv4Network(subnet1["subnet"]).overlaps(ipaddress.IPv4Network(subnet2["subnet"])):
-        raise ValueError("A két Kea alhálózat nem fedheti egymást.")
+    subnet_count = int(_value(values, "subnetCount", "Alhálózatok száma", re.compile(r"^[1-3]$")))
+    subnets = [_kea_subnet(values, index) for index in range(1, subnet_count + 1)]
+    networks = [ipaddress.IPv4Network(subnet["subnet"]) for subnet in subnets]
+    for index, network in enumerate(networks):
+        if any(network.overlaps(other) for other in networks[index + 1:]):
+            raise ValueError("A Kea alhálózatok nem fedhetik egymást.")
     config = {
         "Dhcp4": {
             "loggers": [{
@@ -213,7 +227,7 @@ def build_kea_config(values: object) -> tuple[str, dict]:
             "interfaces-config": {"interfaces": interfaces},
             "valid-lifetime": valid_lifetime,
             "max-valid-lifetime": max_valid_lifetime,
-            "subnet4": [subnet1, subnet2],
+            "subnet4": subnets,
         },
     }
     return machine, config
@@ -234,25 +248,30 @@ def build_commands(kind: object, values: object) -> tuple[str, list[list[str]]]:
     commands: list[list[str]]
     if kind == "ipv4":
         interface = iface()
-        mode = values.get("mode")
-        if mode == "dhcp":
-            commands = [["udhcpc", "-i", interface]]
-        elif mode == "static":
-            address = _ipv4(_value(values, "address", "IPv4 cím/prefix"), "IPv4 cím/prefix", True)
-            if "/" not in address:
-                raise ValueError("IPv4 cím/prefix formátum szükséges.")
-            commands = [["ip", "link", "set", "dev", interface, "up"], ["ip", "addr", "add", address, "dev", interface]]
-        else:
-            raise ValueError("Ismeretlen címzési mód.")
+        address = _ipv4(_value(values, "address", "IPv4 cím/prefix"), "IPv4 cím/prefix", True)
+        if "/" not in address:
+            raise ValueError("IPv4 cím/prefix formátum szükséges.")
+        commands = [["ip", "link", "set", "dev", interface, "up"], ["ip", "addr", "add", address, "dev", interface]]
+    elif kind == "dhcp":
+        commands = [["dhclient", "-v"], ["ip", "-br", "addr"]]
     elif kind == "route":
-        destination = _ipv4(_value(values, "destination", "Célhálózat"), "Célhálózat", True)
-        if "/" not in destination:
-            raise ValueError("A célhálózat CIDR formátumú legyen.")
+        destination = _value(values, "destination", "Célhálózat vagy default").strip()
+        is_default = destination.casefold() == "default"
+        if not is_default:
+            destination = _ipv4(destination, "Célhálózat", True)
+            if "/" not in destination:
+                raise ValueError("A célhálózat CIDR formátumú legyen.")
         gateway = _ipv4(_value(values, "gateway", "Gateway"), "Gateway")
-        command = ["ip", "route", "add", destination, "via", gateway]
         interface = iface(required=False)
-        if interface:
-            command.extend(["dev", interface])
+        if is_default:
+            command = ["ip", "route", "add", "default"]
+            if interface:
+                command.extend(["dev", interface])
+            command.extend(["via", gateway])
+        else:
+            command = ["ip", "route", "add", destination, "via", gateway]
+            if interface:
+                command.extend(["dev", interface])
         commands = [command]
     elif kind == "firewall":
         chain = values.get("chain")
@@ -260,19 +279,20 @@ def build_commands(kind: object, values: object) -> tuple[str, list[list[str]]]:
         protocol = values.get("protocol", "")
         if chain not in {"INPUT", "OUTPUT", "FORWARD"} or action not in {"ACCEPT", "DROP", "REJECT"} or protocol not in {"", "tcp", "udp", "icmp"}:
             raise ValueError("Érvénytelen tűzfal-beállítás.")
-        command = ["iptables", "-A", chain]
+        icmp_type = values.get("icmpType", "")
+        if icmp_type not in {"", "echo-reply"} or (icmp_type and protocol != "icmp"):
+            raise ValueError("Az ICMP típus csak ICMP protokollhoz használható.")
+        command = ["iptables", "-I", chain, "-t", "filter", "-p", "icmp", "--icmp-type", icmp_type] if icmp_type else ["iptables", "-A", chain]
         source = _value(values, "source", "Forrás CIDR", required=False)
         if source:
             source = _ipv4(source, "Forrás CIDR", True)
-            if "/" not in source:
-                raise ValueError("A forrás CIDR formátumú legyen.")
             command.extend(["-s", source])
         port = _value(values, "port", "Port", required=False)
         if port:
             if protocol not in {"tcp", "udp"}:
                 raise ValueError("Portszabályhoz TCP vagy UDP protokoll szükséges.")
             command.extend(["-p", protocol, "--dport", _port(port, "Célport")])
-        elif protocol:
+        elif protocol and not icmp_type:
             command.extend(["-p", protocol])
         command.extend(["-j", action])
         commands = [command]
@@ -291,6 +311,7 @@ def build_commands(kind: object, values: object) -> tuple[str, list[list[str]]]:
         protocol = values.get("protocol")
         if protocol not in {"tcp", "udp"}:
             raise ValueError("Port forwardhoz TCP vagy UDP protokoll szükséges.")
+        external_address = _ipv4(_value(values, "externalAddress", "Külső IPv4 cím"), "Külső IPv4 cím")
         external = _port(_value(values, "externalPort", "Külső port"), "Külső port")
         target = _value(values, "target", "Cél IPv4:port")
         target_parts = target.split(":")
@@ -302,7 +323,7 @@ def build_commands(kind: object, values: object) -> tuple[str, list[list[str]]]:
         prerouting = ["iptables", "-t", "nat", "-A", "PREROUTING"]
         if interface:
             prerouting.extend(["-i", interface])
-        prerouting.extend(["-p", protocol, "--dport", external, "-j", "DNAT", "--to-destination", f"{address}:{target_port}"])
+        prerouting.extend(["-d", external_address, "-p", protocol, "--dport", external, "-j", "DNAT", "--to-destination", f"{address}:{target_port}"])
         forward = ["iptables", "-A", "FORWARD", "-p", protocol, "-d", address, "--dport", target_port, "-j", "ACCEPT"]
         commands = [["sysctl", "-w", "net.ipv4.ip_forward=1"], prerouting, forward]
     elif kind == "stp":
@@ -342,7 +363,7 @@ def build_commands(kind: object, values: object) -> tuple[str, list[list[str]]]:
         machine, config = build_kea_config(values)
         commands = [
             _kea_config_install_command(config),
-            ["systemctl", "start", "kea-dhcp4-server"],
+            ["sh", "-c", KEA_SERVICE_ACTIVATE_SCRIPT],
             ["systemctl", "status", "--no-pager", "kea-dhcp4-server"],
         ]
     else:
@@ -355,7 +376,9 @@ def _append_command_log(machine: str, command: list[str]) -> None:
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     if len(command) >= 3 and command[:3] == ["sh", "-c", KEA_CONFIG_INSTALL_SCRIPT]:
-        description = "install validated Kea DHCPv4 config (backup existing config to .old)"
+        description = "install validated Kea DHCPv4 config (preserve first .old backup)"
+    elif command == ["sh", "-c", KEA_SERVICE_ACTIVATE_SCRIPT]:
+        description = "restart active Kea DHCPv4 service or start inactive service"
     else:
         description = shlex.join(command)
     with _LOG_LOCK:
@@ -365,32 +388,194 @@ def _append_command_log(machine: str, command: list[str]) -> None:
             log.flush()
 
 
+def build_auto_route_commands(state: dict | None = None) -> list[tuple[str, list[str]]]:
+    """Build shortest-path routes between IPv4 networks configured on rN routers."""
+    state = read_lab_state() if state is None else state
+    if not isinstance(state, dict) or state.get("source") != "kathara" or state.get("error"):
+        raise ValueError("Az automata routinghoz olvasható, konfigurált laborállapot szükséges.")
+
+    router_nodes = {}
+    for node in state.get("nodes", []):
+        if not isinstance(node, dict):
+            continue
+        name = node.get("name")
+        if isinstance(name, str) and ROUTER_NAME_RE.fullmatch(name):
+            router_nodes[name] = node
+    if not router_nodes:
+        raise ValueError("Nem található rN nevű router a laborban.")
+
+    def router_sort_key(name: str) -> tuple[int, str]:
+        match = ROUTER_NAME_RE.fullmatch(name)
+        return int(match.group(1)), name.casefold()
+
+    router_interfaces: dict[str, list[tuple[str, ipaddress.IPv4Interface]]] = {}
+    network_owners: dict[ipaddress.IPv4Network, list[tuple[str, str, ipaddress.IPv4Interface]]] = {}
+    for router, node in router_nodes.items():
+        addresses = node.get("ips")
+        if not isinstance(addresses, dict):
+            addresses = {}
+        interfaces = node.get("interfaces")
+        if not isinstance(interfaces, list) or not interfaces:
+            interfaces = list(addresses)
+        configured = []
+        for interface in interfaces:
+            raw_address = addresses.get(interface) if isinstance(interface, str) else None
+            if not isinstance(raw_address, str) or not raw_address.strip():
+                continue
+            address = raw_address.strip()
+            if "/" not in address:
+                address = f"{address}/24"
+            try:
+                parsed = ipaddress.ip_interface(address)
+            except ValueError as exc:
+                raise ValueError(f"{router} {interface}: érvénytelen IPv4 interfészcím ({raw_address}).") from exc
+            if not isinstance(parsed, ipaddress.IPv4Interface):
+                raise ValueError(f"{router} {interface}: csak IPv4 interfészcím használható.")
+            configured.append((interface, parsed))
+            network_owners.setdefault(parsed.network, []).append((router, interface, parsed))
+        if not configured:
+            raise ValueError(f"{router}: nem található beállított IPv4 interfész.")
+        router_interfaces[router] = configured
+
+    adjacency: dict[str, list[tuple[str, str, str]]] = {router: [] for router in router_nodes}
+    for attachments in network_owners.values():
+        for router, interface, _address in attachments:
+            for neighbor, _neighbor_interface, neighbor_address in attachments:
+                if neighbor != router:
+                    adjacency[router].append((neighbor, interface, str(neighbor_address.ip)))
+    for neighbors in adjacency.values():
+        neighbors.sort(key=lambda edge: (router_sort_key(edge[0]), edge[1], edge[2]))
+
+    routes = []
+    unreachable = []
+    networks = sorted(network_owners, key=lambda network: (int(network.network_address), network.prefixlen))
+    for router in sorted(router_nodes, key=router_sort_key):
+        directly_connected = {address.network for _, address in router_interfaces[router]}
+        for network in networks:
+            if network in directly_connected:
+                continue
+            owners = {owner for owner, _, _ in network_owners[network]}
+            queue_items = deque([(router, None)])
+            visited = {router}
+            first_hop = None
+            while queue_items:
+                current, first = queue_items.popleft()
+                if current in owners:
+                    first_hop = first
+                    break
+                for neighbor, interface, gateway in adjacency[current]:
+                    if neighbor in visited:
+                        continue
+                    visited.add(neighbor)
+                    queue_items.append((neighbor, first or (interface, gateway)))
+            if first_hop is None:
+                unreachable.append(f"{router} → {network}")
+                continue
+            interface, gateway = first_hop
+            routes.append((router, ["ip", "route", "add", str(network), "dev", interface, "via", gateway]))
+
+    if unreachable:
+        raise ValueError("Nem található útvonal az alábbi célhálózatokhoz: " + ", ".join(unreachable))
+    return routes
+
+
+def _read_ip_forwarding(kathara: str, machine: str) -> str | None:
+    command = ["sysctl", "-n", "net.ipv4.ip_forward"]
+    argv = [kathara, "exec", "-d", str(LAB_DIR), machine, "--", *command]
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=30, check=False)
+    except subprocess.TimeoutExpired:
+        _append_command_log(machine, command)
+        return None
+    except OSError as exc:
+        raise RuntimeError(f"A Kathará exec nem indítható: {exc}") from exc
+    _append_command_log(machine, command)
+    return (proc.stdout or "").strip() if proc.returncode == 0 else None
+
+
+def _ip_forwarding_setup_hint(machine: str, current_value: str | None) -> str:
+    state = "Az aktuális érték 0." if current_value == "0" else "Az aktuális érték nem olvasható."
+    return (
+        f" {state} A lab.conf fájlban állítsd be ezt a Kathará opciót: "
+        f'{machine}[sysctl]="net.ipv4.ip_forward=1", majd indítsd újra a labort.'
+    )
+
+
 def execute_generated(kind: object, values: object) -> dict:
-    machine, commands = build_commands(kind, values)
+    if kind == "autoRoute":
+        if not isinstance(values, dict) or values:
+            raise ValueError("Az automata routing nem fogad konfigurációs mezőket.")
+        state = read_lab_state()
+        routers = sorted(
+            (node["name"] for node in state.get("nodes", []) if ROUTER_NAME_RE.fullmatch(node.get("name", ""))),
+            key=lambda name: (int(ROUTER_NAME_RE.fullmatch(name).group(1)), name.casefold()),
+        )
+        command_jobs = build_auto_route_commands(state)
+        if not command_jobs:
+            return {
+                "machine": "összes router",
+                "routers": routers,
+                "results": [],
+                "ok": True,
+                "message": "Nincs szükség statikus útvonalra: minden hálózat közvetlenül elérhető.",
+            }
+        machine = "összes router"
+        continue_after_failure = True
+    else:
+        machine, commands = build_commands(kind, values)
+        command_jobs = [(machine, command) for command in commands]
+        routers = []
+        continue_after_failure = kind == "dhcp"
     kathara = shutil.which("kathara")
     if not kathara:
         raise RuntimeError("A Kathará CLI (kathara) nem található a PATH-ban.")
     results = []
-    for command in commands:
-        argv = [kathara, "exec", "-d", str(LAB_DIR), machine, "--", *command]
+    for command_machine, command in command_jobs:
+        argv = [kathara, "exec", "-d", str(LAB_DIR), command_machine, "--", *command]
         try:
             proc = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=30, check=False)
         except subprocess.TimeoutExpired:
-            _append_command_log(machine, command)
-            results.append({"command": shlex.join(command), "ok": False, "error": "A parancs 30 másodperc után időtúllépéssel leállt."})
-            break
+            _append_command_log(command_machine, command)
+            results.append({
+                "machine": command_machine,
+                "command": shlex.join(command),
+                "ok": False,
+                "error": "A parancs 30 másodperc után időtúllépéssel leállt.",
+            })
+            if not continue_after_failure:
+                break
+            continue
         except OSError as exc:
             raise RuntimeError(f"A Kathará exec nem indítható: {exc}") from exc
-        _append_command_log(machine, command)
+        _append_command_log(command_machine, command)
+        command_ok = proc.returncode == 0
+        error = proc.stderr.strip()[:1000] if proc.returncode else ""
+        output = (proc.stdout or "").strip()[:3000]
+        stderr = (proc.stderr or "").strip()[:3000]
+        if (
+            not command_ok
+            and kind in {"nat", "forward"}
+            and command == ["sysctl", "-w", "net.ipv4.ip_forward=1"]
+            and "permission denied" in stderr.casefold()
+        ):
+            current_value = _read_ip_forwarding(kathara, command_machine)
+            if current_value == "1":
+                command_ok = True
+                error = ""
+                output = "Az IP forwarding már engedélyezve van; a beállító sysctl írási tiltása nem akadályozza a NAT-szabályt."
+            else:
+                error = f"{error}{_ip_forwarding_setup_hint(command_machine, current_value)}"[:1000]
         results.append({
+            "machine": command_machine,
             "command": shlex.join(command),
-            "ok": proc.returncode == 0,
-            "error": proc.stderr.strip()[:1000] if proc.returncode else "",
-            "output": (proc.stdout or "").strip()[:3000],
+            "ok": command_ok,
+            "error": error,
+            "output": output,
+            "stderr": stderr,
         })
-        if proc.returncode:
+        if not command_ok and not continue_after_failure:
             break
-    return {"machine": machine, "results": results, "ok": all(item["ok"] for item in results)}
+    return {"machine": machine, "routers": routers, "results": results, "ok": all(item["ok"] for item in results)}
 
 
 def _run_kathara_exec(machine: str, command: list[str], timeout: int = 15) -> subprocess.CompletedProcess:
@@ -656,6 +841,22 @@ def start_lab() -> None:
     if not _safe_lab_file(LAB_DIR / "lab.conf"):
         print(f"Kathará laborindítás kihagyva: nem található lab.conf itt: {LAB_DIR}", flush=True)
         return
+    start_script = LAB_DIR.parent / "tests.py"
+    if start_script.is_file():
+        print(f"Labor indítása: {start_script.parent / 'tests.py'} start", flush=True)
+        try:
+            result = subprocess.run(
+                [sys.executable, "-u", "tests.py", "start"],
+                cwd=start_script.parent,
+                stdout=None,
+                stderr=None,
+                check=False,
+            )
+        except OSError as exc:
+            raise RuntimeError(f"A laborindító tests.py nem indítható: {exc}") from exc
+        if result.returncode:
+            raise RuntimeError(f"A python tests.py start sikertelen (kilépési kód: {result.returncode}).")
+        return
     kathara = shutil.which("kathara")
     if not kathara:
         raise RuntimeError("A Kathará CLI (kathara) nem található a PATH-ban; a labor nem indítható.")
@@ -667,6 +868,100 @@ def start_lab() -> None:
         raise RuntimeError(f"A Kathará labor nem indítható: {exc}") from exc
     if result.returncode:
         raise RuntimeError(f"A kathara lstart sikertelen (kilépési kód: {result.returncode}).")
+
+
+def prompt_check_code() -> str:
+    while True:
+        try:
+            code = input("Add meg a feladat ellenőrző kódját (12 betű/szám): ").strip()
+        except EOFError as exc:
+            raise RuntimeError("A Check funkció kódját indítás előtt meg kell adni.") from exc
+        if CHECK_CODE_RE.fullmatch(code):
+            return code
+        print("Érvénytelen kód. Pontosan 12 betűből és számból álló kódot adj meg.", flush=True)
+
+
+def _read_tests_check_output(session: dict) -> None:
+    try:
+        for line in session["process"].stdout:
+            session["output"].put(line)
+    except OSError as exc:
+        session["output"].put(f"\nA tests.py kimenete nem olvasható: {exc}\n")
+    finally:
+        session["returncode"] = session["process"].wait()
+        session["process"].stdout.close()
+        session["reader_done"].set()
+
+
+def start_tests_check() -> str:
+    if not CHECK_CODE or not CHECK_CODE_RE.fullmatch(CHECK_CODE):
+        raise RuntimeError("Az ellenőrző kód nincs beállítva. Indítsd újra az alkalmazást, és add meg a kódot.")
+    start_script = LAB_DIR.parent / "tests.py"
+    if not start_script.is_file():
+        raise RuntimeError(f"Nem található a labor melletti tests.py: {start_script}")
+
+    with _CHECK_LOCK:
+        for session_id, session in list(_CHECK_SESSIONS.items()):
+            if session["reader_done"].is_set():
+                del _CHECK_SESSIONS[session_id]
+        if _CHECK_SESSIONS:
+            raise RuntimeError("Egy tests.py check már fut.")
+        env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+        try:
+            process = subprocess.Popen(
+                [sys.executable, "-u", "tests.py", "check", CHECK_CODE],
+                cwd=start_script.parent,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=env,
+            )
+        except OSError as exc:
+            raise RuntimeError(f"A tests.py check nem indítható: {exc}") from exc
+        session_id = secrets.token_urlsafe(24)
+        session = {
+            "process": process,
+            "output": queue.Queue(),
+            "reader_done": threading.Event(),
+            "returncode": None,
+            "lock": threading.Lock(),
+        }
+        _CHECK_SESSIONS[session_id] = session
+    threading.Thread(
+        target=_read_tests_check_output,
+        args=(session,),
+        name=f"tests-check-{session_id}",
+        daemon=True,
+    ).start()
+    return session_id
+
+
+def read_tests_check_output(session_id: str) -> dict:
+    with _CHECK_LOCK:
+        session = _CHECK_SESSIONS.get(session_id)
+    if not session:
+        raise KeyError("A Check munkamenet nem található.")
+    with session["lock"]:
+        chunks = []
+        while True:
+            try:
+                chunks.append(session["output"].get_nowait())
+            except queue.Empty:
+                break
+        exited = session["reader_done"].is_set()
+        result = {
+            "output": "".join(chunks),
+            "exited": exited,
+            "returncode": session["returncode"] if exited else None,
+        }
+        if exited:
+            with _CHECK_LOCK:
+                _CHECK_SESSIONS.pop(session_id, None)
+    return result
 
 
 def wipe_kathara() -> None:
@@ -960,6 +1255,13 @@ class Handler(BaseHTTPRequestHandler):
             except RuntimeError as exc:
                 self._send_json(503, {"error": str(exc)})
             return
+        match = re.fullmatch(r"/api/check/([A-Za-z0-9_-]+)/output", path)
+        if match:
+            try:
+                self._send_json(200, read_tests_check_output(match.group(1)))
+            except KeyError as exc:
+                self._send_json(404, {"error": str(exc)})
+            return
         if path == "/commands.log":
             if COMMAND_LOG.is_symlink() or not COMMAND_LOG.is_file():
                 self.send_error(404)
@@ -1006,6 +1308,10 @@ class Handler(BaseHTTPRequestHandler):
                 result = execute_generated(payload.get("kind"), payload.get("values"))
                 self._send_json(200 if result["ok"] else 422, result)
                 return
+            if path == "/api/check":
+                session_id = start_tests_check()
+                self._send_json(201, {"sessionId": session_id})
+                return
             if path == "/api/wipe":
                 _stop_all_connect_shells()
                 try:
@@ -1050,6 +1356,8 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     _install_shutdown_signal_handlers()
     try:
+        if _safe_lab_file(LAB_DIR / "lab.conf") and (LAB_DIR.parent / "tests.py").is_file():
+            CHECK_CODE = prompt_check_code()
         start_lab()
     except RuntimeError as exc:
         raise SystemExit(str(exc)) from exc
