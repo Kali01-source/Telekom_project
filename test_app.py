@@ -1,3 +1,5 @@
+import base64
+import json
 import tempfile
 import threading
 import unittest
@@ -6,6 +8,25 @@ from types import ModuleType
 from unittest.mock import patch
 
 import app
+
+
+def sample_kea_values():
+    return {
+        "device": "r3",
+        "interfaces": "eth1 eth2",
+        "validLifetime": "600",
+        "maxValidLifetime": "7200",
+        "subnet1": "172.16.0.0/24",
+        "poolStart1": "172.16.0.2",
+        "poolEnd1": "172.16.0.200",
+        "router1": "172.16.0.1",
+        "dns1": "80.244.99.200",
+        "subnet2": "172.16.1.0/24",
+        "poolStart2": "172.16.1.2",
+        "poolEnd2": "172.16.1.200",
+        "router2": "172.16.1.1",
+        "dns2": "80.244.99.200",
+    }
 
 
 class LabStateTests(unittest.TestCase):
@@ -248,6 +269,20 @@ class LabStateTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "permission denied"):
                 app.wipe_kathara()
 
+    def test_shutdown_handlers_do_not_register_or_run_global_wipe(self):
+        installed_handlers = {}
+        with patch.object(app.atexit, "register") as register, \
+             patch.object(app.signal, "signal", side_effect=lambda signum, handler: installed_handlers.update({signum: handler})), \
+             patch.object(app.subprocess, "run") as run:
+            app._install_shutdown_signal_handlers()
+            register.assert_not_called()
+            run.assert_not_called()
+
+        signum = app.signal.SIGTERM
+        with self.assertRaises(SystemExit) as raised:
+            installed_handlers[signum](signum, None)
+        self.assertEqual(raised.exception.code, 128 + signum)
+
     def test_build_commands_is_allowlisted_and_checks_lab_machine(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -271,7 +306,7 @@ class LabStateTests(unittest.TestCase):
             root = Path(temp)
             (root / "lab.conf").write_text("r1[0]=lan\n", encoding="utf-8")
             log = root / "commands.log"
-            completed = type("Result", (), {"returncode": 0, "stderr": ""})()
+            completed = type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})()
             payload = {"device": "r1", "interface": "eth2", "mode": "dhcp"}
             with patch.object(app, "LAB_DIR", root), patch.object(app, "COMMAND_LOG", log), \
                  patch.object(app.shutil, "which", return_value="/usr/bin/kathara"), \
@@ -284,6 +319,108 @@ class LabStateTests(unittest.TestCase):
             self.assertFalse(run.call_args.kwargs.get("shell", False))
             self.assertEqual(run.call_args.kwargs["errors"], "replace")
             self.assertEqual(log.read_text(encoding="utf-8"), "r1 > udhcpc -i eth2\n")
+
+    def test_kea_config_matches_sample_and_is_valid_json(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "lab.conf").write_text("r3[1]=lan0\nr3[2]=lan1\n", encoding="utf-8")
+            with patch.object(app, "LAB_DIR", root):
+                machine, config = app.build_kea_config(sample_kea_values())
+                _, commands = app.build_commands("kea", sample_kea_values())
+        self.assertEqual(machine, "r3")
+        self.assertEqual(config["Dhcp4"]["interfaces-config"]["interfaces"], ["eth1", "eth2"])
+        self.assertEqual(config["Dhcp4"]["valid-lifetime"], 600)
+        self.assertEqual(config["Dhcp4"]["max-valid-lifetime"], 7200)
+        self.assertEqual(config["Dhcp4"]["subnet4"], [
+            {
+                "subnet": "172.16.0.0/24",
+                "pools": [{"pool": "172.16.0.2 - 172.16.0.200"}],
+                "option-data": [
+                    {"name": "routers", "data": "172.16.0.1"},
+                    {"name": "subnet-mask", "data": "255.255.255.0"},
+                    {"name": "domain-name-servers", "data": "80.244.99.200"},
+                ],
+            },
+            {
+                "subnet": "172.16.1.0/24",
+                "pools": [{"pool": "172.16.1.2 - 172.16.1.200"}],
+                "option-data": [
+                    {"name": "routers", "data": "172.16.1.1"},
+                    {"name": "subnet-mask", "data": "255.255.255.0"},
+                    {"name": "domain-name-servers", "data": "80.244.99.200"},
+                ],
+            },
+        ])
+        self.assertEqual(len(commands), 3)
+        install = commands[0]
+        self.assertEqual(install[:2], ["sh", "-c"])
+        self.assertEqual(install[2], app.KEA_CONFIG_INSTALL_SCRIPT)
+        self.assertNotIn("172.16.0.0", install[2])
+        self.assertEqual(json.loads(base64.b64decode(install[4]))["Dhcp4"]["valid-lifetime"], 600)
+        self.assertIn('[ -e "$backup" ] || [ -L "$backup" ]', install[2])
+        self.assertEqual(commands[1], ["systemctl", "start", "kea-dhcp4-server"])
+        self.assertEqual(commands[2], ["systemctl", "status", "--no-pager", "kea-dhcp4-server"])
+
+    def test_kea_rejects_bad_lifetimes_interfaces_pool_router_dns_and_overlap(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "lab.conf").write_text("r3[1]=lan0\nr3[2]=lan1\n", encoding="utf-8")
+            cases = []
+            bad = sample_kea_values()
+            bad["maxValidLifetime"] = "599"
+            cases.append(bad)
+            bad = sample_kea_values()
+            bad["interfaces"] = "eth1 eth9"
+            cases.append(bad)
+            bad = sample_kea_values()
+            bad["poolEnd1"] = "172.16.1.200"
+            cases.append(bad)
+            bad = sample_kea_values()
+            bad["router1"] = "172.16.0.2"
+            cases.append(bad)
+            bad = sample_kea_values()
+            bad["dns2"] = "not-an-ip"
+            cases.append(bad)
+            bad = sample_kea_values()
+            bad["subnet2"] = "172.16.0.0/24"
+            bad["poolStart2"] = "172.16.0.210"
+            bad["poolEnd2"] = "172.16.0.220"
+            bad["router2"] = "172.16.0.1"
+            cases.append(bad)
+            with patch.object(app, "LAB_DIR", root):
+                for values in cases:
+                    with self.subTest(values=values), self.assertRaises(ValueError):
+                        app.build_kea_config(values)
+
+    def test_kea_execute_installs_starts_and_checks_service_in_order(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "lab.conf").write_text("r3[1]=lan0\nr3[2]=lan1\n", encoding="utf-8")
+            log = root / "commands.log"
+            results = [
+                type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})(),
+                type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})(),
+                type("Result", (), {"returncode": 0, "stdout": "Active: active (running)", "stderr": ""})(),
+            ]
+            with patch.object(app, "LAB_DIR", root), patch.object(app, "COMMAND_LOG", log), \
+                 patch.object(app.shutil, "which", return_value="/usr/bin/kathara"), \
+                 patch.object(app.subprocess, "run", side_effect=results) as run:
+                result = app.execute_generated("kea", sample_kea_values())
+                log_lines = log.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(result["ok"])
+        self.assertEqual([call.args[0][6:9] for call in run.call_args_list], [
+            ["sh", "-c", app.KEA_CONFIG_INSTALL_SCRIPT],
+            ["systemctl", "start", "kea-dhcp4-server"],
+            ["systemctl", "status", "--no-pager"],
+        ])
+        self.assertEqual(result["results"][-1]["output"], "Active: active (running)")
+        self.assertEqual(len(log_lines), 3)
+        self.assertIn("validated Kea DHCPv4 config", log_lines[0])
+        self.assertNotIn(base64.b64encode(b"172.16.0.0").decode(), log_lines[0])
+        self.assertEqual(log_lines[1:], [
+            "r3 > systemctl start kea-dhcp4-server",
+            "r3 > systemctl status --no-pager kea-dhcp4-server",
+        ])
 
 
 if __name__ == "__main__":

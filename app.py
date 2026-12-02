@@ -3,8 +3,9 @@
 
 from __future__ import annotations
 
-import errno
 import atexit
+import base64
+import errno
 import ipaddress
 import json
 import os
@@ -41,6 +42,27 @@ IFCONFIG_RE = re.compile(
     r"(\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?)"
 )
 MACHINE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,63}$")
+KEA_CONFIG_INSTALL_SCRIPT = """set -eu
+config=/etc/kea/kea-dhcp4.conf
+backup=/etc/kea/kea-dhcp4.conf.old
+tmp=$(mktemp /etc/kea/.kea-dhcp4.conf.XXXXXX)
+trap 'rm -f "$tmp"' EXIT
+if [ -e "$backup" ] || [ -L "$backup" ]; then
+  echo "Backup already exists: $backup" >&2
+  exit 1
+fi
+printf '%s' "$1" | base64 -d > "$tmp"
+chmod 0644 "$tmp"
+if [ -e "$config" ] || [ -L "$config" ]; then
+  mv -- "$config" "$backup"
+fi
+if ! mv -- "$tmp" "$config"; then
+  if [ -e "$backup" ] && [ ! -e "$config" ]; then
+    mv -- "$backup" "$config"
+  fi
+  exit 1
+fi
+trap - EXIT"""
 _PTY_SESSIONS: dict[str, dict] = {}
 _PTY_LOCK = threading.Lock()
 _LOG_LOCK = threading.Lock()
@@ -93,6 +115,113 @@ def _port(value: str, label: str) -> str:
     if not value.isdigit() or not 1 <= int(value) <= 65535:
         raise ValueError(f"{label}: 1 és 65535 közötti port szükséges.")
     return value
+
+
+def _kea_subnet(values: dict, index: int, dns_default: str) -> dict:
+    network_value = _value(values, f"subnet{index}", f"{index}. alhálózat")
+    try:
+        network = ipaddress.IPv4Network(network_value, strict=True)
+    except ValueError as exc:
+        raise ValueError(f"{index}. alhálózat: érvényes, hálózati címre illeszkedő IPv4 CIDR szükséges.") from exc
+    if network.prefixlen > 30:
+        raise ValueError(f"{index}. alhálózat: legalább két kiosztható IPv4 cím szükséges.")
+
+    def host_address(key: str, label: str) -> ipaddress.IPv4Address:
+        raw = _value(values, key, label)
+        try:
+            return ipaddress.IPv4Address(raw)
+        except ipaddress.AddressValueError as exc:
+            raise ValueError(f"{label}: érvényes IPv4 cím szükséges.") from exc
+
+    pool_start = host_address(f"poolStart{index}", f"{index}. pool kezdete")
+    pool_end = host_address(f"poolEnd{index}", f"{index}. pool vége")
+    router = host_address(f"router{index}", f"{index}. router cím")
+    if pool_start not in network or pool_end not in network or int(pool_start) > int(pool_end):
+        raise ValueError(f"{index}. pool: a kezdő és záró cím legyen a hálózatban, növekvő sorrendben.")
+    if pool_start in {network.network_address, network.broadcast_address} or pool_end in {
+        network.network_address, network.broadcast_address,
+    }:
+        raise ValueError(f"{index}. pool: hálózati és broadcast cím nem osztható ki.")
+    if router not in network or router in {network.network_address, network.broadcast_address}:
+        raise ValueError(f"{index}. router cím: a cím legyen használható cím az alhálózatban.")
+    if int(pool_start) <= int(router) <= int(pool_end):
+        raise ValueError(f"{index}. router cím nem lehet a kiosztható pool tartományában.")
+
+    dns_text = _value(values, f"dns{index}", f"{index}. DNS szerverek", required=False) or dns_default
+    dns_servers = [item.strip() for item in dns_text.split(",") if item.strip()]
+    if not dns_servers:
+        raise ValueError(f"{index}. DNS szerver: legalább egy IPv4 cím szükséges.")
+    for server in dns_servers:
+        try:
+            ipaddress.IPv4Address(server)
+        except ipaddress.AddressValueError as exc:
+            raise ValueError(f"{index}. DNS szerverek: csak érvényes IPv4 címek adhatók meg.") from exc
+
+    return {
+        "subnet": str(network),
+        "pools": [{"pool": f"{pool_start} - {pool_end}"}],
+        "option-data": [
+            {"name": "routers", "data": str(router)},
+            {"name": "subnet-mask", "data": str(network.netmask)},
+            {"name": "domain-name-servers", "data": ", ".join(dns_servers)},
+        ],
+    }
+
+
+def build_kea_config(values: object) -> tuple[str, dict]:
+    if not isinstance(values, dict):
+        raise ValueError("Hiányzó Kea DHCP konfiguráció.")
+    machine = _require_machine(values.get("device"))
+    interface_text = _value(values, "interfaces", "Kiszolgáló interfészek")
+    interfaces = interface_text.split()
+    interface_pattern = re.compile(r"^eth\d{1,3}$")
+    if not interfaces or len(interfaces) > 16 or len(set(interfaces)) != len(interfaces):
+        raise ValueError("Adj meg 1–16 különböző interfészt.")
+    if any(not interface_pattern.fullmatch(item) for item in interfaces):
+        raise ValueError("Az interfészek formátuma eth0, eth1, … legyen.")
+    lab_interfaces = {
+        f"eth{match.group(2)}"
+        for line in (LAB_DIR / "lab.conf").read_text(errors="replace").splitlines()
+        if (match := MACHINE_LINK_RE.match(line)) and match.group(1) == machine
+    }
+    if lab_interfaces and not set(interfaces).issubset(lab_interfaces):
+        raise ValueError(f"Nem laborinterfész: {', '.join(sorted(set(interfaces) - lab_interfaces))}.")
+
+    def lifetime(key: str, label: str) -> int:
+        raw = _value(values, key, label, re.compile(r"^\d{1,10}$"))
+        seconds = int(raw)
+        if not 1 <= seconds <= 2**32 - 1:
+            raise ValueError(f"{label}: 1 és 4294967295 közötti másodperc szükséges.")
+        return seconds
+
+    valid_lifetime = lifetime("validLifetime", "Alapértelmezett bérleti idő")
+    max_valid_lifetime = lifetime("maxValidLifetime", "Maximális bérleti idő")
+    if max_valid_lifetime < valid_lifetime:
+        raise ValueError("A maximális bérleti idő nem lehet kisebb az alapértelmezettnél.")
+    dns_default = "80.244.99.200"
+    subnet1 = _kea_subnet(values, 1, dns_default)
+    subnet2 = _kea_subnet(values, 2, dns_default)
+    if ipaddress.IPv4Network(subnet1["subnet"]).overlaps(ipaddress.IPv4Network(subnet2["subnet"])):
+        raise ValueError("A két Kea alhálózat nem fedheti egymást.")
+    config = {
+        "Dhcp4": {
+            "loggers": [{
+                "name": "kea-dhcp4",
+                "severity": "INFO",
+                "output_options": [{"output": "/var/log/kea/dhcp4.log", "maxver": 10}],
+            }],
+            "interfaces-config": {"interfaces": interfaces},
+            "valid-lifetime": valid_lifetime,
+            "max-valid-lifetime": max_valid_lifetime,
+            "subnet4": [subnet1, subnet2],
+        },
+    }
+    return machine, config
+
+
+def _kea_config_install_command(config: dict) -> list[str]:
+    encoded = base64.b64encode(json.dumps(config, indent=2).encode("utf-8")).decode("ascii")
+    return ["sh", "-c", KEA_CONFIG_INSTALL_SCRIPT, "kea-config-writer", encoded]
 
 
 def build_commands(kind: object, values: object) -> tuple[str, list[list[str]]]:
@@ -209,6 +338,13 @@ def build_commands(kind: object, values: object) -> tuple[str, list[list[str]]]:
         commands = [["resolvectl", "dns", interface, server]]
         if domain:
             commands.append(["resolvectl", "domain", interface, domain])
+    elif kind == "kea":
+        machine, config = build_kea_config(values)
+        commands = [
+            _kea_config_install_command(config),
+            ["systemctl", "start", "kea-dhcp4-server"],
+            ["systemctl", "status", "--no-pager", "kea-dhcp4-server"],
+        ]
     else:
         raise ValueError("Nem támogatott konfigurációtípus.")
     return machine, commands
@@ -218,10 +354,14 @@ def _append_command_log(machine: str, command: list[str]) -> None:
     flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
+    if len(command) >= 3 and command[:3] == ["sh", "-c", KEA_CONFIG_INSTALL_SCRIPT]:
+        description = "install validated Kea DHCPv4 config (backup existing config to .old)"
+    else:
+        description = shlex.join(command)
     with _LOG_LOCK:
         fd = os.open(COMMAND_LOG, flags, 0o600)
         with os.fdopen(fd, "a", encoding="utf-8") as log:
-            log.write(f"{machine} > {shlex.join(command)}\n")
+            log.write(f"{machine} > {description}\n")
             log.flush()
 
 
@@ -246,6 +386,7 @@ def execute_generated(kind: object, values: object) -> dict:
             "command": shlex.join(command),
             "ok": proc.returncode == 0,
             "error": proc.stderr.strip()[:1000] if proc.returncode else "",
+            "output": (proc.stdout or "").strip()[:3000],
         })
         if proc.returncode:
             break
@@ -557,20 +698,11 @@ def wipe_kathara() -> None:
         print("A Kathará wipe sikeresen lefutott.", flush=True)
 
 
-def _wipe_on_exit() -> None:
-    _stop_all_connect_shells()
-    try:
-        wipe_kathara()
-    except RuntimeError as exc:
-        print(f"Kilépéskori Kathará wipe hiba: {exc}", flush=True)
-
-
 def _exit_on_signal(signum: int, _frame: object) -> None:
     raise SystemExit(128 + signum)
 
 
-def _install_shutdown_cleanup() -> None:
-    atexit.register(_wipe_on_exit)
+def _install_shutdown_signal_handlers() -> None:
     for name in ("SIGTERM", "SIGHUP", "SIGQUIT"):
         signum = getattr(signal, name, None)
         if signum is not None:
@@ -916,7 +1048,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    _install_shutdown_cleanup()
+    _install_shutdown_signal_handlers()
     try:
         start_lab()
     except RuntimeError as exc:

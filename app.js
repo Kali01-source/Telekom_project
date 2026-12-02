@@ -64,6 +64,22 @@ const forms = {
     { key: "server", label: "DNS szerver IPv4", placeholder: "1.1.1.1", value: "1.1.1.1" },
     { key: "search", label: "Keresési tartomány (opcionális)", placeholder: "lab.local", value: "" },
   ] },
+  kea: { fields: [
+    { key: "device", label: "DHCP szerver gép", type: "node", value: "r3" },
+    { key: "interfaces", label: "Kiszolgáló interfészek", placeholder: "eth1 eth2", value: "eth1 eth2", help: "Az interfészekről érkező klienseknek oszt IP-címet." },
+    { key: "validLifetime", label: "Alapértelmezett bérleti idő (mp)", type: "number", value: "600" },
+    { key: "maxValidLifetime", label: "Maximális bérleti idő (mp)", type: "number", value: "7200" },
+    { key: "subnet1", label: "1. alhálózat", placeholder: "172.16.0.0/24", value: "172.16.0.0/24" },
+    { key: "poolStart1", label: "1. pool kezdete", placeholder: "172.16.0.2", value: "172.16.0.2" },
+    { key: "poolEnd1", label: "1. pool vége", placeholder: "172.16.0.200", value: "172.16.0.200" },
+    { key: "router1", label: "1. router IPv4 címe", placeholder: "172.16.0.1", value: "172.16.0.1" },
+    { key: "dns1", label: "1. DNS szerverek (vesszővel)", placeholder: "80.244.99.200", value: "80.244.99.200" },
+    { key: "subnet2", label: "2. alhálózat", placeholder: "172.16.1.0/24", value: "172.16.1.0/24" },
+    { key: "poolStart2", label: "2. pool kezdete", placeholder: "172.16.1.2", value: "172.16.1.2" },
+    { key: "poolEnd2", label: "2. pool vége", placeholder: "172.16.1.200", value: "172.16.1.200" },
+    { key: "router2", label: "2. router IPv4 címe", placeholder: "172.16.1.1", value: "172.16.1.1" },
+    { key: "dns2", label: "2. DNS szerverek (vesszővel)", placeholder: "80.244.99.200", value: "80.244.99.200" },
+  ] },
 };
 
 function esc(value) {
@@ -145,7 +161,7 @@ function renderForm(type) {
     let input;
     if (field.type === "select") input = `<select id="f-${field.key}" name="${field.key}">${field.options.map(([value, label]) => `<option value="${esc(value)}">${esc(label)}</option>`).join("")}</select>`;
     else if (field.type === "node") input = `<div class="device-field-control"><select id="f-${field.key}" name="${field.key}">${machineOptions(field.value)}</select><button class="pick-device-button" type="button" data-pick-device="${field.key}">Kijelölés az ábrán</button></div>`;
-    else input = `<input id="f-${field.key}" name="${field.key}" placeholder="${esc(field.placeholder || "")}" value="${esc(field.value || "")}" spellcheck="false">`;
+    else input = `<input id="f-${field.key}" name="${field.key}" type="${field.type === "number" ? "number" : "text"}" ${field.type === "number" ? 'min="1" max="4294967295"' : ""} placeholder="${esc(field.placeholder || "")}" value="${esc(field.value || "")}" spellcheck="false">`;
     return `<div class="${cls}"><label for="f-${field.key}">${esc(field.label)}</label>${input}${field.help ? `<small>${esc(field.help)}</small>` : ""}</div>`;
   }).join("")}</div><p id="device-picker-status" class="device-picker-status" role="status" hidden></p><div class="generate-row"><button type="submit" class="generate-button">Execute</button><span class="validation" id="validation" role="alert"></span></div>`;
   setDevicePicker(false);
@@ -356,10 +372,14 @@ $("#config-form").addEventListener("submit", (event) => {
     resultMessage.textContent = failed.length
       ? `${result.machine}: ${result.results.length} parancsból ${failed.length} hibával zárult: ${failed[0].error || failed[0].command}`
       : `${result.results.length} parancs sikeresen lefutott a(z) ${result.machine} gépen. Napló: commands.log`;
+    const outputs = result.results.filter((item) => item.output).map((item) => item.output);
+    $("#execution-output").textContent = outputs.join("\n\n");
+    $("#execution-output").hidden = !outputs.length;
     await refreshState();
   }).catch((error) => {
     validation.textContent = error.message;
     resultPanel.hidden = true;
+    $("#execution-output").hidden = true;
   }).finally(() => {
     button.disabled = false;
   });

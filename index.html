@@ -77,11 +77,13 @@
           <button class="config-tab" data-type="stp">STP / Bridge</button>
           <button class="config-tab" data-type="ospf">OSPF</button>
           <button class="config-tab" data-type="dns">DNS</button>
+          <button class="config-tab" data-type="kea">Kea DHCPv4</button>
         </nav>
         <div class="config-content">
           <form id="config-form" autocomplete="off"></form>
           <div id="execution-result" class="execution-result" role="status" aria-live="polite" hidden>
             <strong id="execution-message"></strong><a href="/commands.log" target="_blank" rel="noopener">Parancsnapló megnyitása</a>
+            <pre id="execution-output" hidden></pre>
           </div>
         </div>
       </div>
