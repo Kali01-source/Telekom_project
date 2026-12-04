@@ -1,5 +1,8 @@
 import base64
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -45,6 +48,28 @@ def sample_auto_route_state():
 
 
 class LabStateTests(unittest.TestCase):
+    def test_app_exits_before_startup_when_lab_directory_is_missing_or_blank(self):
+        for configured_path in (None, "", "   "):
+            with self.subTest(configured_path=configured_path):
+                env = os.environ.copy()
+                if configured_path is None:
+                    env.pop("KATHARA_LAB_DIR", None)
+                else:
+                    env["KATHARA_LAB_DIR"] = configured_path
+
+                result = subprocess.run(
+                    [sys.executable, app.__file__],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=5,
+                    check=False,
+                )
+
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(app.LAB_DIR_REQUIRED_ERROR, result.stderr)
+                self.assertNotIn("Kathará Topológia:", result.stdout)
+
     def test_reads_machines_links_and_startup_addresses(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

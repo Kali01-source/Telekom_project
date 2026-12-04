@@ -32,9 +32,16 @@ ROOT = Path(__file__).resolve().parent
 _IS_WINDOWS = os.name == "nt"
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8000"))
-LAB_DIR = Path(
-    os.environ.get("KATHARA_LAB_DIR", str(ROOT.parent / "zh_minta" / "lab"))
-).expanduser().resolve()
+_configured_lab_dir = os.environ.get("KATHARA_LAB_DIR")
+LAB_DIR: Path | None = (
+    Path(_configured_lab_dir).expanduser().resolve()
+    if _configured_lab_dir and _configured_lab_dir.strip()
+    else None
+)
+LAB_DIR_REQUIRED_ERROR = (
+    "A KATHARA_LAB_DIR környezeti változó nincs beállítva vagy üres. "
+    "Állítsd be annak a labor mappának az elérési útjára, amely a lab.conf fájlt tartalmazza."
+)
 COMMAND_LOG = ROOT / "commands.log"
 MACHINE_LINK_RE = re.compile(r"^\s*([A-Za-z0-9_.-]+)\[(\d+)\]\s*=\s*(.*?)\s*$")
 IP_COMMAND_RE = re.compile(
@@ -837,11 +844,18 @@ def _safe_lab_file(path: Path) -> bool:
         return False
 
 
+def _require_lab_directory() -> Path:
+    if LAB_DIR is None:
+        raise RuntimeError(LAB_DIR_REQUIRED_ERROR)
+    return LAB_DIR
+
+
 def start_lab() -> None:
-    if not _safe_lab_file(LAB_DIR / "lab.conf"):
-        print(f"Kathará laborindítás kihagyva: nem található lab.conf itt: {LAB_DIR}", flush=True)
+    lab_dir = _require_lab_directory()
+    if not _safe_lab_file(lab_dir / "lab.conf"):
+        print(f"Kathará laborindítás kihagyva: nem található lab.conf itt: {lab_dir}", flush=True)
         return
-    start_script = LAB_DIR.parent / "tests.py"
+    start_script = lab_dir.parent / "tests.py"
     if start_script.is_file():
         print(f"Labor indítása: {start_script.parent / 'tests.py'} start", flush=True)
         try:
@@ -860,8 +874,8 @@ def start_lab() -> None:
     kathara = shutil.which("kathara")
     if not kathara:
         raise RuntimeError("A Kathará CLI (kathara) nem található a PATH-ban; a labor nem indítható.")
-    argv = [kathara, "lstart", "-d", str(LAB_DIR)]
-    print(f"Kathará labor indítása: {LAB_DIR}", flush=True)
+    argv = [kathara, "lstart", "-d", str(lab_dir)]
+    print(f"Kathará labor indítása: {lab_dir}", flush=True)
     try:
         result = subprocess.run(argv, check=False)
     except OSError as exc:
@@ -1354,15 +1368,19 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    try:
+        lab_dir = _require_lab_directory()
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from exc
     _install_shutdown_signal_handlers()
     try:
-        if _safe_lab_file(LAB_DIR / "lab.conf") and (LAB_DIR.parent / "tests.py").is_file():
+        if _safe_lab_file(lab_dir / "lab.conf") and (lab_dir.parent / "tests.py").is_file():
             CHECK_CODE = prompt_check_code()
         start_lab()
     except RuntimeError as exc:
         raise SystemExit(str(exc)) from exc
     print(f"Kathará Topológia: http://{HOST}:{PORT}")
-    print(f"Labor könyvtár: {LAB_DIR}")
+    print(f"Labor könyvtár: {lab_dir}")
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     try:
         server.serve_forever()
