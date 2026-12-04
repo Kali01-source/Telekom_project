@@ -7,6 +7,7 @@ Helyben futó, magyar nyelvű webes felület Kathará laborok topológiájának 
 Python 3.10+, a Kathará CLI (`kathara`) és működő Docker/Kathará környezet szükséges. Linuxon és macOS-en a Python oldal nem igényel külső csomagot; Windowson a Connect interaktív shellhez a `pywinpty` csomagot használja.
 
 > **FONTOS:** A `KATHARA_LAB_DIR` mindig a `lab` mappára mutat, NEM a teljes letöltött gyakorlati (vagy zh) állományra! 
+Ez a változó kötelező, és annak a mappának az elérési útját kell megadnia, amely közvetlenül tartalmazza a `lab.conf` fájlt. Hiányzó vagy üres értéknél az alkalmazás hibaüzenettel leáll, mielőtt Kathará-labort indítana vagy HTTP-szervert nyitna.
 
 ```bash
 KATHARA_LAB_DIR=/path/to/your/lab python3 app.py
@@ -24,9 +25,9 @@ $env:KATHARA_LAB_DIR = "C:\path\to\your\lab"
 py -3 app.py
 ```
 
-Alapértelmezésben a program a projektmappa melletti `zh_minta\lab` könyvtárban keresi a `lab.conf` fájlt; más laborhoz állítsd be a `KATHARA_LAB_DIR` változót. Ezután nyisd meg a http://127.0.0.1:8000 címet.
+Ezután nyisd meg a http://127.0.0.1:8000 címet.
 
-Ha a `KATHARA_LAB_DIR` nincs megadva, a program a projektmappa melletti `zh_minta\lab` könyvtárat használja. Ha a labor mappájának szülőkönyvtárában található `tests.py`, induláskor bekéri az ellenőrző kódot, majd a saját Python-interpreterével, abból a könyvtárból, pufferelés nélkül futtatja a `python tests.py start` parancsot; a kiírások közvetlenül a konzolon jelennek meg. A topológia fölötti `Check` gomb a megadott kóddal futtatja a `python tests.py check <kód>` parancsot, és az eredményét élőben mutatja a terminálpanelben. Nem nulla kilépési kód esetén a webalkalmazás nem indul el a `start` parancs után. Ha nincs ilyen indítófájl, a program a `kathara lstart -d <lab mappa>` módra esik vissza.
+Ha a labor mappájának szülőkönyvtárában található `tests.py`, induláskor bekéri az ellenőrző kódot, majd a saját Python-interpreterével, abból a könyvtárból, pufferelés nélkül futtatja a `python tests.py start` parancsot; a kiírások közvetlenül a konzolon jelennek meg. A topológia fölötti `Check` gomb a megadott kóddal futtatja a `python tests.py check <kód>` parancsot, és az eredményét élőben mutatja a terminálpanelben. Nem nulla kilépési kód esetén a webalkalmazás nem indul el a `start` parancs után. Ha nincs ilyen indítófájl, a program a `kathara lstart -d <lab mappa>` módra esik vissza.
 
 ## Megjelenített adatok
 
