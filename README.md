@@ -6,6 +6,8 @@ Helyben futó, magyar nyelvű webes felület Kathará laborok topológiájának 
 
 Python 3.10+, a Kathará CLI (`kathara`) és működő Docker/Kathará környezet szükséges. Linuxon és macOS-en a Python oldal nem igényel külső csomagot; Windowson a Connect interaktív shellhez a `pywinpty` csomagot használja.
 
+> **FONTOS:** A `KATHARA_LAB_DIR` mindig a `lab` mappára mutat, NEM a teljes letöltött gyakorlati (vagy zh) állományra! 
+
 ```bash
 KATHARA_LAB_DIR=/path/to/your/lab python3 app.py
 ```
